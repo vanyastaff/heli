@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+### Added
+
+- **Shared build scripts** (`[store] shared_scripts = true`, with
+  `shared_crates`; off by default). The build script of a registry
+  dependency runs once per store: heli stands in for the script's program,
+  keeps what a run printed and a copy of its `OUT_DIR`, and replays it in
+  every other build directory, with that directory's path where a text
+  file named the first one's. A run is reused where cargo itself would
+  have found it fresh: for the same program, the same target, profile,
+  features and `DEP_*` values, and the same values of the variables and
+  files the script names. A script that reads something it does not name
+  gets the first worktree's answer in all of them
+  (docs/build-store.md#shared-build-scripts, with the other limits).
+
 ### Fixed
 
 - **The build store works with cargo 1.100's build-directory layout.**

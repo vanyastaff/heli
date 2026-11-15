@@ -835,6 +835,87 @@ linked only by the build directory that compiled it, and by none once
 that directory is gone: the others hold copies, so it saves their time,
 not their disk.
 
+## Shared build scripts
+
+The build script of a registry dependency does the same work in every
+worktree: it compiles the same C sources and generates the same code.
+With `[store] shared_scripts = true`, beside `shared_crates`, heli runs it
+once per store and copies what it made into every build directory that
+needs it. Both settings are off by default.
+
+cargo runs a build script itself, so heli stands in for the script's
+program. Where it shares the program's compilation ([shared
+crates](#shared-crates)), it leaves the program beside the place cargo
+runs it from, as `heli-build-script`, and puts a copy of itself there,
+dated as the program is: cargo compares that file's time with the script's
+dependencies and with the script's run. cargo then runs heli with
+everything it gives a build script (`src/scripts.rs`):
+
+- **The key** is a digest of the program, its arguments, and what cargo
+  tells a build script: `TARGET`, `HOST`, `PROFILE`, `OPT_LEVEL`, `DEBUG`,
+  `RUSTC`, `RUSTDOC`, `RUSTC_LINKER`, `RUSTC_WORKSPACE_WRAPPER`, `CARGO`,
+  `CARGO_ENCODED_RUSTFLAGS`, and every `CARGO_FEATURE_*`, `CARGO_CFG_*`,
+  `CARGO_PKG_*`, `CARGO_MANIFEST_*` and `DEP_*`, with the build
+  directory's path replaced by a placeholder. `OUT_DIR`, `NUM_JOBS`, the
+  jobserver and `CARGO_TRIM_PATHS_*` are not part of it: they differ from
+  one build directory to the next without changing what the script makes.
+- **A miss** runs the program, passes on what it prints, and keeps the
+  run as an entry of `<store>/.crates/`: what it printed, a copy of its
+  `OUT_DIR`, the value of each variable it named
+  (`rerun-if-env-changed`), and the digest of each file it named
+  (`rerun-if-changed`) outside its package. A lock per key makes a second
+  run of the same script wait for the first, and use it.
+- **A hit** is a kept run whose variables and files are as recorded: heli
+  empties `OUT_DIR`, copies the kept one into it, and prints what the
+  program printed. Several runs of one key are kept side by side, one for
+  each set of values the script named.
+
+`OUT_DIR` is in what a script prints (`rustc-link-search`) and often in
+what it writes, and it is not at the same place below every build
+directory: cargo puts it under the target's directory when one is asked
+for, and names it by a hash of the profile. What a script printed, and a
+text file that names `OUT_DIR` or the build directory, are kept with
+placeholders and restored with the paths of the build directory they are
+restored in, in each spelling a program may write: as cargo gave it, with
+`\` or `/` between its components, and with each `\` doubled.
+
+This reuses a run where cargo itself would have found it fresh, had it
+happened in this build directory: cargo runs a script again for the
+variables and files it names, and for nothing else. The limits follow:
+
+- What a script reads without naming it is not watched, by cargo or by
+  heli: `PATH`, a C compiler found there, a variable the workspace sets in
+  `[env]`. cargo still runs the script once in every build directory;
+  heli runs it once for all of them, so such a script gets the first
+  worktree's answer everywhere, also after `cargo clean`.
+- A file that is not text is restored as it is, and so is a text file
+  that spells the path in another case. An object file's debug
+  information names the build directory it was compiled in: 258 of the
+  380 files of `aws-lc-sys` 0.47 do. Nothing reads that path to build.
+- What a script writes outside `OUT_DIR` is not replayed.
+- Every build script heli stands in for holds a copy of heli, 6 MB each:
+  for a workspace with 56 of them, 0.35 GB more in each build directory.
+  A copy keeps working after heli is upgraded, as the version it is.
+- A run is not kept when the program fails, when it names a directory to
+  watch outside its package, when its `OUT_DIR` holds a link, or more than
+  1 GiB.
+- The runs of workspace members' build scripts are never shared: heli
+  stands in only for programs it shares, those of packages that are not
+  local ones.
+- With `[cargo] home = "isolated"` the package's path differs in every
+  worktree, and so does the key: nothing is shared.
+
+A restored `OUT_DIR` is not one the program built. Before the program runs
+there again (a variable it named changed, or cargo is run without heli),
+heli empties it. Without heli's variable in the environment, the stand-in
+only runs the program.
+
+Accounting counts a kept run in `.crates/` like a shared crate that no
+build directory links: its bytes are its own, since every build directory
+holds a copy. `gc` lists it as `crate`, and [eviction](#eviction) takes
+it by tier 8. The list of a key's kept runs (`.crates/.scripts/<key>`, a
+line each) is rewritten without the evicted ones when a run is kept.
+
 ## Dependency epochs
 
 Separate worktrees and artifact directories do not remove Cargo's shared

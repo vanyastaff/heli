@@ -61,8 +61,50 @@ fn vendor(fixture: &Fixture) -> PathBuf {
             ),
         ],
     );
+    vendored(
+        &root.join("heli-script-dep"),
+        &[
+            (
+                "Cargo.toml",
+                "[package]\nname='heli-script-dep'\nversion='1.0.0'\nedition='2021'\nbuild='build.rs'\n\
+                 [build-dependencies]\ncc='=1.0.0'\n",
+            ),
+            ("build.rs", SCRIPT),
+            (
+                "src/lib.rs",
+                "include!(concat!(env!(\"OUT_DIR\"), \"/generated.rs\"));\n\
+                 pub fn value() -> u32 { GENERATED + env!(\"HELI_SCRIPT_DEP\").parse::<u32>().unwrap() }\n",
+            ),
+        ],
+    );
     root
 }
+
+/// The build script of `heli-script-dep`: it adds a line to the file
+/// `HELI_TEST_SCRIPT_RUNS` names each time it runs, watches
+/// `HELI_TEST_FLAVOR`, and writes into `OUT_DIR` generated code, a text
+/// file that names `OUT_DIR`, and a file that is not text.
+const SCRIPT: &str = r#"use std::io::Write;
+
+fn main() {
+    let out = std::env::var("OUT_DIR").unwrap();
+    if let Ok(runs) = std::env::var("HELI_TEST_SCRIPT_RUNS") {
+        let mut runs = std::fs::OpenOptions::new().create(true).append(true).open(runs).unwrap();
+        runs.write_all(b"run\n").unwrap();
+    }
+    let flavor = std::env::var("HELI_TEST_FLAVOR").unwrap_or_default();
+    let generated = format!("pub const GENERATED: u32 = {};", cc::generated());
+    std::fs::write(format!("{out}/generated.rs"), generated).unwrap();
+    std::fs::write(format!("{out}/where.txt"), &out).unwrap();
+    std::fs::create_dir_all(format!("{out}/nested/empty")).unwrap();
+    std::fs::write(format!("{out}/nested/data.bin"), [0xffu8, 0x00, 0x01]).unwrap();
+    std::fs::write(format!("{out}/flavor.txt"), &flavor).unwrap();
+    println!("cargo::rerun-if-env-changed=HELI_TEST_FLAVOR");
+    println!("cargo::rustc-env=HELI_SCRIPT_DEP=7");
+    println!("cargo::rustc-link-search=native={out}");
+    eprintln!("the script of heli-script-dep ran in {out}");
+}
+"#;
 
 /// Writes the vendored package in `package`: `files`, and their checksums.
 fn vendored(package: &Path, files: &[(&str, &str)]) {
@@ -381,6 +423,146 @@ fn a_check_in_one_build_directory_leaves_the_others_fresh() {
         times(&store),
         "a check again checked the consumers"
     );
+}
+
+/// With `shared_scripts`, the build script of a dependency runs once for
+/// every build directory: the others get a copy of its `OUT_DIR`, with
+/// their own path where a text file named the first one's, and what the
+/// script printed. A variable the script watches is part of what a run is
+/// kept for.
+#[test]
+fn a_build_script_runs_once_for_every_build_directory() {
+    let fixture = Fixture::new("basic");
+    let store = fixture.path("store");
+    fixture.configure(&format!(
+        "[store]\npaths = ['{}']\nshared_crates = true\nshared_scripts = true\n",
+        store.display()
+    ));
+    let vendor = vendor(&fixture);
+    let first = project_on(&fixture, "first", &vendor, "heli-script-dep");
+    let second = project_on(&fixture, "second", &vendor, "heli-script-dep");
+    let runs = fixture.path("script-runs");
+    let heli = |dir: &Path, command: &str, flavor: Option<&str>| {
+        let mut heli = fixture.heli([command, "--quiet"]);
+        heli.current_dir(dir)
+            .env_remove("CARGO_TARGET_DIR")
+            .env("HELI_TEST_SCRIPT_RUNS", &runs);
+        if let Some(flavor) = flavor {
+            heli.env("HELI_TEST_FLAVOR", flavor);
+        }
+        let output = heli.output().expect("run heli");
+        assert_success(&output, &format!("cargo heli {command}"));
+    };
+    let ran = || {
+        std::fs::read_to_string(&runs)
+            .unwrap_or_default()
+            .lines()
+            .count()
+    };
+    // The `OUT_DIR` of the script in each build directory, and its flavor.
+    let out_dirs = || -> Vec<(PathBuf, String)> {
+        artifacts(&store, "where", ".txt")
+            .iter()
+            .map(|named| {
+                let out = named.parent().expect("an OUT_DIR").to_path_buf();
+                let flavor = std::fs::read_to_string(out.join("flavor.txt")).expect("a flavor");
+                (out, flavor)
+            })
+            .collect()
+    };
+
+    heli(&first, "build", None);
+    assert_eq!(ran(), 1);
+    heli(&second, "build", None);
+    assert_eq!(ran(), 1, "the second build directory ran the script again");
+
+    let outs = out_dirs();
+    assert_eq!(outs.len(), 2, "{outs:?}");
+    assert_ne!(outs[0].0, outs[1].0);
+    for (out, flavor) in &outs {
+        let named = std::fs::read_to_string(out.join("where.txt")).expect("where.txt");
+        assert_eq!(Path::new(&named), out, "a text file names its own OUT_DIR");
+        assert_eq!(
+            std::fs::read_to_string(out.join("generated.rs")).expect("generated.rs"),
+            "pub const GENERATED: u32 = 5;"
+        );
+        assert_eq!(
+            std::fs::read(out.join("nested").join("data.bin")).expect("data.bin"),
+            [0xff, 0x00, 0x01]
+        );
+        assert!(out.join("nested").join("empty").is_dir());
+        assert_eq!(flavor, "");
+    }
+
+    // What the script printed reached cargo in both: the tests read the
+    // variable it set, and nothing runs again.
+    heli(&first, "test", None);
+    heli(&second, "test", None);
+    assert_eq!(ran(), 1);
+
+    // Built again, nothing is compiled: heli in the script's place is as
+    // old as the script's program, no older than what the script depends
+    // on (`cc`) and no newer than its run.
+    let consumers = built(&store, "libconsumer-");
+    let times = |files: &[PathBuf]| -> Vec<std::time::SystemTime> {
+        files
+            .iter()
+            .map(|path| {
+                std::fs::metadata(path)
+                    .and_then(|meta| meta.modified())
+                    .expect("a time")
+            })
+            .collect()
+    };
+    let compiled = times(&consumers);
+    assert_eq!(compiled.len(), 2, "{consumers:?}");
+    heli(&first, "build", None);
+    heli(&second, "build", None);
+    assert_eq!(
+        compiled,
+        times(&consumers),
+        "a build again compiled the consumers"
+    );
+    assert_eq!(ran(), 1);
+
+    // The variable it watches changes: cargo runs it again, once for both.
+    heli(&second, "build", Some("salty"));
+    assert_eq!(ran(), 2);
+    heli(&first, "build", Some("salty"));
+    assert_eq!(ran(), 2);
+    assert!(out_dirs().iter().all(|(_, flavor)| flavor == "salty"));
+
+    // Both runs are kept: without the variable again, the first serves.
+    heli(&second, "build", None);
+    assert_eq!(ran(), 2);
+    let flavors: Vec<String> = out_dirs().into_iter().map(|(_, flavor)| flavor).collect();
+    assert_eq!(flavors.iter().filter(|flavor| flavor.is_empty()).count(), 1);
+}
+
+/// Without `shared_scripts`, each build directory runs the script itself.
+#[test]
+fn without_the_setting_each_build_directory_runs_the_script() {
+    let fixture = Fixture::new("basic");
+    let store = fixture.path("store");
+    fixture.configure(&format!(
+        "[store]\npaths = ['{}']\nshared_crates = true\n",
+        store.display()
+    ));
+    let vendor = vendor(&fixture);
+    let runs = fixture.path("script-runs");
+    for name in ["first", "second"] {
+        let project = project_on(&fixture, name, &vendor, "heli-script-dep");
+        let output = fixture
+            .heli(["build", "--quiet"])
+            .current_dir(&project)
+            .env_remove("CARGO_TARGET_DIR")
+            .env("HELI_TEST_SCRIPT_RUNS", &runs)
+            .output()
+            .expect("run heli");
+        assert_success(&output, "cargo heli build");
+    }
+    let ran = std::fs::read_to_string(&runs).expect("the runs");
+    assert_eq!(ran.lines().count(), 2);
 }
 
 /// Without the setting, nothing is shared.

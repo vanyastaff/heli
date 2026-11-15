@@ -63,6 +63,7 @@ mod recycle;
 mod rerun;
 mod run_id;
 mod runlog;
+mod scripts;
 mod session;
 mod setup;
 mod source;
@@ -80,6 +81,10 @@ use std::ffi::OsString;
 const REFUSED: i32 = 2;
 
 fn main() {
+    // In place of a build script's program, where cargo runs it (`scripts`).
+    if let Some(program) = scripts::standing_in() {
+        scripts::main(program);
+    }
     // cargo's `RUSTC_WRAPPER`, in a run heli set it for (`crates`).
     let args: Vec<OsString> = std::env::args_os().collect();
     if crates::wrapping(&args) {

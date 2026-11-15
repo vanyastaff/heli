@@ -118,10 +118,14 @@ pub fn environment(
     if configured {
         return Vec::new();
     }
-    vec![
+    let mut variables = vec![
         ("RUSTC_WRAPPER", program.into_os_string()),
         (VAR, OsString::from("1")),
-    ]
+    ];
+    if config.shared_scripts {
+        variables.push((crate::scripts::VAR, OsString::from("1")));
+    }
+    variables
 }
 
 /// The entries in `store`: `<store>/.crates/<2 hex>/<hex>`, each with its
@@ -183,6 +187,9 @@ pub fn unshared(entry: &Path) -> (u64, Option<u64>) {
     for name in ["meta.json", "used"] {
         bytes += fs::metadata(entry.join(name)).map_or(0, |meta| meta.len());
     }
+    // A kept run of a build script (`crate::scripts`) is copied, never
+    // linked.
+    bytes += crate::scripts::held(entry);
     let used = modified(&entry.join("used")).map(crate::clock::unix_seconds);
     (bytes, used)
 }
@@ -263,6 +270,9 @@ struct Compilation {
     /// change in every build directory, and each would find its dependents
     /// stale. Only the build directory that compiled the entry links it.
     check: bool,
+    /// Whether it is a build script's program, which heli stands in for
+    /// where the script's runs are shared (`crate::scripts`).
+    script: bool,
     out_dir: PathBuf,
     /// The build directory: `<store>/<2 hex>/<hex>`.
     build: PathBuf,
@@ -332,10 +342,13 @@ impl Compilation {
             return None;
         }
         let crates = build.parent()?.parent()?.join(DIR);
+        let script =
+            crate_name.starts_with("build_script_") && value("--crate-type") == Some("bin");
         Some(Self {
             crate_name,
             extra,
             check,
+            script,
             out_dir,
             build,
             crates,
@@ -495,7 +508,42 @@ impl Compilation {
         }
         // Its last use, for eviction.
         let _ = File::create(entry.join("used"));
+        self.stand_in();
         Some(0)
+    }
+
+    /// Where the runs of build scripts are shared, leaves a build script's
+    /// program beside the place cargo runs it from and puts heli there
+    /// (`crate::scripts`). The program stays where it is when that fails.
+    ///
+    /// heli stands there as a copy with the program's time, not as a link
+    /// to one file for every build script: cargo compares that file's time
+    /// with the script's dependencies (older, and the script is compiled
+    /// again) and with the script's run (newer, and it runs again).
+    fn stand_in(&self) {
+        if !self.script || !crate::scripts::enabled() {
+            return;
+        }
+        let suffix = std::env::consts::EXE_SUFFIX;
+        let cargo_runs = self
+            .out_dir
+            .join(format!("{}{}{suffix}", self.crate_name, self.extra));
+        let program = crate::scripts::program(&self.out_dir);
+        let Some(written) = modified(&cargo_runs) else {
+            return;
+        };
+        remove(&program);
+        if fs::rename(&cargo_runs, &program).is_err() {
+            return;
+        }
+        let stood_in = std::env::current_exe()
+            .and_then(|heli| fs::copy(heli, &cargo_runs))
+            .and_then(|_| File::options().write(true).open(&cargo_runs))
+            .and_then(|file| file.set_modified(written));
+        if stood_in.is_err() {
+            remove(&cargo_runs);
+            let _ = fs::rename(&program, &cargo_runs);
+        }
     }
 
     /// Whether the variables and files `meta` recorded are as they were.
@@ -579,7 +627,7 @@ impl Compilation {
             let _ = fs::remove_dir_all(&staging);
             return code(status);
         }
-        match self.publish(&staging, &files, &linked, messages, entry) {
+        let code = match self.publish(&staging, &files, &linked, messages, entry) {
             Ok(()) => 0,
             Err(error) => {
                 eprintln!(
@@ -598,7 +646,9 @@ impl Compilation {
                 let _ = fs::remove_dir_all(&staging);
                 0
             }
-        }
+        };
+        self.stand_in();
+        code
     }
 
     /// Links the staged files that are not yet into the output directory,
@@ -760,7 +810,7 @@ struct Meta {
 /// which has that shape too when the package's name is two hex digits
 /// (`cc`): such a directory is the build directory only when no ancestor of
 /// it is one (a store may be named `build`).
-fn build_dir(out_dir: &Path) -> Option<PathBuf> {
+pub(crate) fn build_dir(out_dir: &Path) -> Option<PathBuf> {
     let hex = |name: Option<&OsStr>, length: Option<usize>| {
         name.and_then(OsStr::to_str).is_some_and(|name| {
             length.is_none_or(|length| name.len() == length)
@@ -846,14 +896,14 @@ fn tree(dir: &Path) -> Vec<(String, String)> {
 }
 
 /// The SHA-256 of the file at `path`, in hex.
-fn digest_of(path: &Path) -> Option<String> {
+pub(crate) fn digest_of(path: &Path) -> Option<String> {
     let mut file = File::open(path).ok()?;
     let mut hasher = Sha256::new();
     std::io::copy(&mut file, &mut hasher).ok()?;
     Some(hex(&hasher.finalize()))
 }
 
-fn hex(bytes: &[u8]) -> String {
+pub(crate) fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
@@ -1191,6 +1241,7 @@ mod tests {
             crate_name: "tokio".to_owned(),
             extra: "-0123abcd".to_owned(),
             check: false,
+            script: false,
             out_dir: dir.path().to_path_buf(),
             build: dir.path().to_path_buf(),
             crates: dir.path().to_path_buf(),
@@ -1224,6 +1275,7 @@ mod tests {
             crate_name: "libc".to_owned(),
             extra: "-0123abcd".to_owned(),
             check: false,
+            script: false,
             out_dir: dir.path().to_path_buf(),
             build: dir.path().to_path_buf(),
             crates: dir.path().to_path_buf(),
@@ -1302,6 +1354,7 @@ mod tests {
             crate_name: "build_script_build".to_owned(),
             extra: String::new(),
             check: false,
+            script: false,
             out_dir: dir.path().to_path_buf(),
             build: dir.path().to_path_buf(),
             crates: dir.path().to_path_buf(),

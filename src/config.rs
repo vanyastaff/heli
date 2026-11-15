@@ -50,6 +50,8 @@
 //! unknown_hours = 1    # tier 7: build directories of no known workspace
 //! shared_crates = true # each registry crate compiled once per store
 //!                      # (docs/build-store.md#shared-crates); default false
+//! shared_scripts = true # with shared_crates: each registry crate's build
+//!                      # script run once per store; default false
 //! crate_hours = 24     # tier 8: shared crates no build directory links
 //! ```
 //!
@@ -192,6 +194,10 @@ pub struct StoreConfig {
     /// Compile each registry dependency once per volume, and keep it once,
     /// linked into every build directory (`crate::crates`); default off.
     pub shared_crates: bool,
+    /// With `shared_crates`: the build script of each registry dependency
+    /// is run once per store, and its output copied into every build
+    /// directory (`crate::scripts`); default off.
+    pub shared_scripts: bool,
     /// Tier 8: shared crates no build directory links, unused this many
     /// hours; default 24.
     pub crate_hours: Option<u64>,
