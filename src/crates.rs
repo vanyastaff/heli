@@ -26,7 +26,9 @@
 //! - **a hit** (an entry whose variables and files are as recorded) links
 //!   the files into `--out-dir` with hard links, writes the dep-info and
 //!   replays the messages with this build directory in them, and compiles
-//!   nothing: one physical copy on the volume for every build directory;
+//!   nothing: one physical copy on the volume for every build directory.
+//!   What a check wrote, and files older than what they depend on in this
+//!   build directory, are copied instead;
 //! - **a miss** compiles into a private staging directory, links each file
 //!   into `--out-dir` as rustc announces it (cargo starts the dependents on
 //!   the `.rmeta`), and publishes the staging directory as the entry by a
@@ -59,8 +61,10 @@ pub const DIR: &str = ".crates";
 /// The placeholder for the build directory in what an entry records.
 const BUILD: &str = "\u{1}heli-build\u{1}";
 
-/// The version of an entry's layout and key.
-const SCHEMA: u32 = 1;
+/// The version of an entry's layout and key. 2: an entry of a crate whose
+/// name starts with `lib` has its dep-info (version 1 lost it, and cargo
+/// never found such a crate fresh).
+const SCHEMA: u32 = 2;
 
 /// Whether this process is heli as cargo's `RUSTC_WRAPPER`: [`VAR`] set and
 /// a compiler to run (`rustc`, or `clippy-driver` as cargo's workspace
@@ -253,6 +257,12 @@ fn code(status: ExitStatus) -> i32 {
 struct Compilation {
     crate_name: String,
     extra: String,
+    /// Whether it writes metadata and nothing to link, as `cargo check`
+    /// asks. cargo sets the time of such a file once the compiler exits
+    /// (since 1.90), so a hit copies it: the time of a linked one would
+    /// change in every build directory, and each would find its dependents
+    /// stale. Only the build directory that compiled the entry links it.
+    check: bool,
     out_dir: PathBuf,
     /// The build directory: `<store>/<2 hex>/<hex>`.
     build: PathBuf,
@@ -292,7 +302,21 @@ impl Compilation {
             return None;
         }
         let crate_name = value("--crate-name")?.to_owned();
-        let extra = codegen("extra-filename")?;
+        // cargo 1.100 names a build script's files for the crate alone: its
+        // unit has a directory of its own.
+        let extra = codegen("extra-filename").unwrap_or_default();
+        let emit = text
+            .iter()
+            .find_map(|arg| arg.strip_prefix("--emit="))
+            .or_else(|| value("--emit"));
+        let check = emit.is_some_and(|kinds| {
+            let emits = |kind: &str| {
+                kinds
+                    .split(',')
+                    .any(|emitted| emitted.split('=').next() == Some(kind))
+            };
+            emits("metadata") && !emits("link")
+        });
         let out_dir = PathBuf::from(value("--out-dir")?);
         let source = text
             .iter()
@@ -311,6 +335,7 @@ impl Compilation {
         Some(Self {
             crate_name,
             extra,
+            check,
             out_dir,
             build,
             crates,
@@ -380,7 +405,7 @@ impl Compilation {
             .collect();
         // What the build script set for the compiler (`cargo::rustc-env`).
         if let Some(out) = std::env::var_os("OUT_DIR").map(PathBuf::from) {
-            let output = out.parent().map(|dir| dir.join("output"));
+            let output = script_output(&out);
             for name in output.map(|output| rustc_env(&output)).unwrap_or_default() {
                 if let Ok(value) = std::env::var(&name) {
                     vars.push((name, value));
@@ -426,18 +451,14 @@ impl Compilation {
             return None;
         }
         let files = entry.join("files");
-        let built = meta
-            .files
-            .iter()
-            .filter_map(|name| modified(&files.join(name)))
-            .max()?;
+        let built = entry_time(&files, &meta.files)?;
         let newer = externs(args)
             .iter()
             .filter_map(|path| modified(path))
             .any(|time| time > built);
         if let Some(output) = std::env::var_os("OUT_DIR")
             .map(PathBuf::from)
-            .and_then(|out| out.parent().map(|dir| dir.join("output")))
+            .and_then(|out| script_output(&out))
             && modified(&output).is_some_and(|time| time > built)
         {
             File::options()
@@ -449,10 +470,15 @@ impl Compilation {
         for name in &meta.files {
             let to = self.out_dir.join(name);
             remove(&to);
-            if newer {
+            if newer || self.check {
+                let time = if newer {
+                    std::time::SystemTime::now()
+                } else {
+                    built
+                };
                 fs::copy(files.join(name), &to)
                     .and_then(|_| File::options().write(true).open(&to))
-                    .and_then(|file| file.set_modified(std::time::SystemTime::now()))
+                    .and_then(|file| file.set_modified(time))
                     .ok()?;
             } else {
                 link(&files.join(name), &to).ok()?;
@@ -681,8 +707,8 @@ impl Compilation {
     }
 
     /// The files in `dir` this compilation writes: named for the crate and
-    /// its extra filename (`libtokio-0123abcd.rlib`, `tokio-0123abcd.d`,
-    /// `build_script_build-0123abcd.exe`).
+    /// its extra filename (`libtokio-0123abcd.rlib`, `tokio-0123abcd.d`),
+    /// or for the crate alone when cargo gave none (`build_script_build.exe`).
     fn outputs(&self, dir: &Path) -> Vec<OsString> {
         let stem = format!("{}{}", self.crate_name, self.extra);
         let Ok(entries) = fs::read_dir(dir) else {
@@ -693,10 +719,16 @@ impl Compilation {
             .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_file()))
             .map(|entry| entry.file_name())
             .filter(|name| {
+                // A library has the prefix `lib`, the dep-info has not, and
+                // a crate's own name may start with it (`libc-0123abcd.d`).
                 let name = name.to_string_lossy();
-                let name = name.strip_prefix("lib").unwrap_or(&name);
-                name.strip_prefix(stem.as_str())
-                    .is_some_and(|rest| rest.is_empty() || rest.starts_with('.'))
+                [Some(name.as_ref()), name.strip_prefix("lib")]
+                    .into_iter()
+                    .flatten()
+                    .any(|name| {
+                        name.strip_prefix(stem.as_str())
+                            .is_some_and(|rest| rest.is_empty() || rest.starts_with('.'))
+                    })
             })
             .collect();
         names.sort();
@@ -723,6 +755,11 @@ struct Meta {
 }
 
 /// The build directory `out_dir` is in: its ancestor `<store>/<2 hex>/<hex>`.
+///
+/// cargo 1.100 keeps a unit in `<profile>/build/<package>/<hash>` below it,
+/// which has that shape too when the package's name is two hex digits
+/// (`cc`): such a directory is the build directory only when no ancestor of
+/// it is one (a store may be named `build`).
 fn build_dir(out_dir: &Path) -> Option<PathBuf> {
     let hex = |name: Option<&OsStr>, length: Option<usize>| {
         name.and_then(OsStr::to_str).is_some_and(|name| {
@@ -731,14 +768,41 @@ fn build_dir(out_dir: &Path) -> Option<PathBuf> {
                 && name.bytes().all(|byte| byte.is_ascii_hexdigit())
         })
     };
-    out_dir
-        .ancestors()
-        .find(|dir| {
-            hex(dir.file_name(), None)
-                && dir.file_name().is_some_and(|name| name.len() > 2)
-                && hex(dir.parent().and_then(Path::file_name), Some(2))
-        })
-        .map(Path::to_path_buf)
+    let found = out_dir.ancestors().find(|dir| {
+        hex(dir.file_name(), None)
+            && dir.file_name().is_some_and(|name| name.len() > 2)
+            && hex(dir.parent().and_then(Path::file_name), Some(2))
+    })?;
+    // A profile's `build` is never directly in the build directory.
+    if let Some(units) = found.parent().and_then(Path::parent)
+        && units.file_name() == Some(OsStr::new("build"))
+        && let Some(outer) = build_dir(units)
+        && units.parent() != Some(outer.as_path())
+    {
+        return Some(outer);
+    }
+    Some(found.to_path_buf())
+}
+
+/// The time of the entry whose files `names` are in `files`: its oldest
+/// file's. cargo does not compare every file a compilation writes (a
+/// proc-macro's debug information is written after its library), and the
+/// oldest is no later than whichever it does.
+fn entry_time(files: &Path, names: &[String]) -> Option<std::time::SystemTime> {
+    names
+        .iter()
+        .filter_map(|name| modified(&files.join(name)))
+        .min()
+}
+
+/// What a build script printed, as cargo keeps it beside the script's
+/// `OUT_DIR` `out`: `output`, or `run/stdout` from cargo 1.100. cargo tells
+/// by this file's time whether the script ran after its package was built.
+fn script_output(out: &Path) -> Option<PathBuf> {
+    let unit = out.parent()?;
+    [unit.join("output"), unit.join("run").join("stdout")]
+        .into_iter()
+        .find(|output| output.is_file())
 }
 
 /// The variables a build script's `output` sets for the compiler.
@@ -941,6 +1005,28 @@ mod tests {
         ]);
         let compilation = of(&shared).expect("shared");
         assert_eq!(compilation.extra, "-2974315c36bbf455");
+        assert!(!compilation.check);
+        // What `cargo check` asks for: metadata, and nothing to link.
+        let mut check = shared.clone();
+        check.push(OsString::from("--emit=dep-info,metadata"));
+        assert!(of(&check).expect("shared").check);
+        for linking in [
+            &["--emit=dep-info,metadata,link"][..],
+            &["--emit", "dep-info,link"],
+            &["--emit=dep-info,metadata,link=/x/libmemchr.rlib"],
+        ] {
+            let mut args = shared.clone();
+            args.extend(linking.iter().map(OsString::from));
+            assert!(!of(&args).expect("shared").check, "{linking:?}");
+        }
+        for checking in [
+            &["--emit", "dep-info,metadata"][..],
+            &["--emit=dep-info,metadata=/x/libmemchr.rmeta"],
+        ] {
+            let mut args = shared.clone();
+            args.extend(checking.iter().map(OsString::from));
+            assert!(of(&args).expect("shared").check, "{checking:?}");
+        }
         assert_eq!(compilation.build, build);
         assert_eq!(
             compilation.crates,
@@ -962,6 +1048,122 @@ mod tests {
         assert!(of(&outside).is_none());
         // A crate root outside its package.
         assert!(Compilation::of_package(&shared, build.join("elsewhere")).is_none());
+    }
+
+    /// The store's build directory `D:\heli-cache\c2\bc1f29c69ee791`, or its
+    /// Unix spelling.
+    fn store_build_dir() -> PathBuf {
+        Path::new(if cfg!(windows) {
+            r"D:\heli-cache"
+        } else {
+            "/heli-cache"
+        })
+        .join("c2")
+        .join("bc1f29c69ee791")
+    }
+
+    /// cargo 1.100 keeps each unit in `<profile>/build/<package>/<hash>/out`:
+    /// the directory of a package named with two hex digits (`cc`) has the
+    /// shape of a build directory, and is not one.
+    #[test]
+    fn a_unit_directory_of_a_two_hex_digit_package_is_not_the_build_directory() {
+        let build = store_build_dir();
+        let unit = build.join("debug").join("build");
+        for package in ["cc", "memchr"] {
+            let out = unit.join(package).join("a65c9359e7f3216b").join("out");
+            assert_eq!(build_dir(&out), Some(build.clone()), "{package}");
+        }
+        // A run of the package's build script, and a cross build.
+        let run = unit.join("cc").join("db11ca2a35429a5a").join("out");
+        assert_eq!(build_dir(&run), Some(build.clone()));
+        let cross = build
+            .join("aarch64-apple-ios")
+            .join("debug")
+            .join("build")
+            .join("cc")
+            .join("a65c9359e7f3216b")
+            .join("out");
+        assert_eq!(build_dir(&cross), Some(build.clone()));
+        // A store may itself be named `build`.
+        let named = Path::new(if cfg!(windows) { r"D:\build" } else { "/build" })
+            .join("c2")
+            .join("bc1f29c69ee791");
+        assert_eq!(
+            build_dir(&named.join("debug").join("deps")),
+            Some(named.clone())
+        );
+        assert_eq!(
+            build_dir(
+                &named
+                    .join("debug")
+                    .join("build")
+                    .join("cc")
+                    .join("a65c9359e7f3216b")
+                    .join("out")
+            ),
+            Some(named)
+        );
+        // Nor is a store named `build` a profile's `build`, whatever is
+        // above it.
+        let nested = Path::new(if cfg!(windows) { r"D:\ab" } else { "/ab" })
+            .join("cdef")
+            .join("build")
+            .join("c2")
+            .join("bc1f29c69ee791");
+        assert_eq!(
+            build_dir(&nested.join("debug").join("deps")),
+            Some(nested.clone())
+        );
+        // Outside a store there is none, whatever the package.
+        let outside = Path::new(if cfg!(windows) {
+            r"D:\work\target"
+        } else {
+            "/work/target"
+        })
+        .join("debug")
+        .join("build");
+        assert_eq!(
+            build_dir(&outside.join("memchr").join("a65c9359e7f3216b").join("out")),
+            None
+        );
+    }
+
+    /// cargo 1.100 names a build script's files for the crate alone
+    /// (`build_script_build.exe`): it passes no `-C extra-filename`.
+    #[test]
+    fn a_build_script_without_an_extra_filename_is_shared() {
+        let registry = if cfg!(windows) {
+            r"C:\home\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f"
+        } else {
+            "/home/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f"
+        };
+        let package = Path::new(registry).join("httparse-1.10.1");
+        let build = store_build_dir();
+        let out = build
+            .join("debug")
+            .join("build")
+            .join("httparse")
+            .join("88f2dad56c823bd1")
+            .join("out");
+        let script = args(&[
+            "--crate-name",
+            "build_script_build",
+            "--edition=2018",
+            package.join("build.rs").to_str().unwrap(),
+            "--crate-type",
+            "bin",
+            "-C",
+            "metadata=4413da8846140038",
+            "--out-dir",
+            out.to_str().unwrap(),
+            "--cap-lints",
+            "allow",
+        ]);
+        let compilation = Compilation::of_package(&script, package).expect("shared");
+        assert_eq!(compilation.crate_name, "build_script_build");
+        assert_eq!(compilation.extra, "");
+        assert_eq!(compilation.build, build);
+        assert_eq!(compilation.out_dir, out);
     }
 
     #[test]
@@ -988,6 +1190,7 @@ mod tests {
         let compilation = Compilation {
             crate_name: "tokio".to_owned(),
             extra: "-0123abcd".to_owned(),
+            check: false,
             out_dir: dir.path().to_path_buf(),
             build: dir.path().to_path_buf(),
             crates: dir.path().to_path_buf(),
@@ -999,6 +1202,118 @@ mod tests {
                 OsString::from("libtokio-0123abcd.rlib"),
                 OsString::from("libtokio-0123abcd.rmeta"),
                 OsString::from("tokio-0123abcd.d"),
+            ]
+        );
+    }
+
+    /// A crate's own name may start with `lib` (`libc`): its dep-info is
+    /// `libc-<hash>.d`, its library `liblibc-<hash>.rlib`.
+    #[test]
+    fn outputs_of_a_crate_named_lib_include_its_dep_info() {
+        let dir = crate::test_tmp::tempdir();
+        for name in [
+            "libc-0123abcd.d",
+            "liblibc-0123abcd.rlib",
+            "liblibc-0123abcd.rmeta",
+            "libc-89abcdef.d",
+            "libcfg_if-0123abcd.rmeta",
+        ] {
+            fs::write(dir.path().join(name), "").unwrap();
+        }
+        let compilation = Compilation {
+            crate_name: "libc".to_owned(),
+            extra: "-0123abcd".to_owned(),
+            check: false,
+            out_dir: dir.path().to_path_buf(),
+            build: dir.path().to_path_buf(),
+            crates: dir.path().to_path_buf(),
+            sources: dir.path().to_path_buf(),
+        };
+        assert_eq!(
+            compilation.outputs(dir.path()),
+            [
+                OsString::from("libc-0123abcd.d"),
+                OsString::from("liblibc-0123abcd.rlib"),
+                OsString::from("liblibc-0123abcd.rmeta"),
+            ]
+        );
+    }
+
+    #[test]
+    fn an_entrys_time_is_its_oldest_files() {
+        let dir = crate::test_tmp::tempdir();
+        let now = std::time::SystemTime::now();
+        let earlier = now - std::time::Duration::from_secs(60);
+        let names = [
+            "rustversion-0123abcd.pdb".to_owned(),
+            "rustversion-0123abcd.dll".to_owned(),
+        ];
+        for (name, time) in names.iter().zip([now, earlier]) {
+            let path = dir.path().join(name);
+            fs::write(&path, "").unwrap();
+            File::options()
+                .write(true)
+                .open(&path)
+                .and_then(|file| file.set_modified(time))
+                .unwrap();
+        }
+        assert_eq!(
+            entry_time(dir.path(), &names),
+            modified(&dir.path().join(&names[1]))
+        );
+        assert_eq!(entry_time(dir.path(), &[]), None);
+    }
+
+    #[test]
+    fn a_build_scripts_output_is_found_in_either_layout() {
+        let dir = crate::test_tmp::tempdir();
+        // Before cargo 1.100: `<package>-<hash>/{out,output}`.
+        let old = dir.path().join("serde-0123abcd");
+        fs::create_dir_all(old.join("out")).unwrap();
+        assert_eq!(script_output(&old.join("out")), None);
+        fs::write(old.join("output"), "cargo::rustc-env=A=1\n").unwrap();
+        assert_eq!(script_output(&old.join("out")), Some(old.join("output")));
+        // From cargo 1.100: `<package>/<hash>/{out,run/stdout}`.
+        let new = dir.path().join("serde").join("0123abcd");
+        fs::create_dir_all(new.join("out")).unwrap();
+        fs::create_dir_all(new.join("run")).unwrap();
+        assert_eq!(script_output(&new.join("out")), None);
+        fs::write(new.join("run").join("stdout"), "cargo::rustc-env=B=2\n").unwrap();
+        let found = script_output(&new.join("out")).expect("the output");
+        assert_eq!(found, new.join("run").join("stdout"));
+        assert_eq!(rustc_env(&found), ["B"]);
+    }
+
+    #[test]
+    fn outputs_without_an_extra_filename_are_named_for_the_crate_alone() {
+        let dir = crate::test_tmp::tempdir();
+        for name in [
+            "build_script_build.d",
+            "build_script_build.exe",
+            "build_script_build.pdb",
+            "build_script_build",
+            "build_script_build-0123abcd.exe",
+            "build_script_builder.exe",
+            "build-script-build.exe",
+        ] {
+            fs::write(dir.path().join(name), "").unwrap();
+        }
+        let compilation = Compilation {
+            crate_name: "build_script_build".to_owned(),
+            extra: String::new(),
+            check: false,
+            out_dir: dir.path().to_path_buf(),
+            build: dir.path().to_path_buf(),
+            crates: dir.path().to_path_buf(),
+            sources: dir.path().to_path_buf(),
+        };
+        assert_eq!(
+            compilation.outputs(dir.path()),
+            [
+                OsString::from("build_script_build"),
+                OsString::from("build_script_build.d"),
+                OsString::from("build_script_build.exe"),
+                OsString::from("build_script_build.pdb"),
             ]
         );
     }

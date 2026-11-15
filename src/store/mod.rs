@@ -28,6 +28,7 @@ pub mod evict;
 pub mod home;
 pub mod kind;
 pub mod ladder;
+pub mod layout;
 pub mod lease;
 pub mod managed;
 pub mod orphan;

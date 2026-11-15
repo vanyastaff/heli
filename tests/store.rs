@@ -241,19 +241,23 @@ fn assert_placed(store: &Path, workspace: &Path) {
         "the binary is in the worktree's target/"
     );
     assert!(
-        !target.join("deps").exists() && !target.join("incremental").exists(),
+        ["deps", "incremental", "build", ".fingerprint"]
+            .iter()
+            .all(|name| !target.join(name).exists()),
         "no intermediates in the worktree's target/"
     );
     let dirs = build_dirs(store);
     assert_eq!(dirs.len(), 1, "one build directory: {dirs:?}");
-    let deps = dirs[0].join("debug").join("deps");
-    let built = std::fs::read_dir(&deps)
-        .expect("the store's deps/")
-        .any(|entry| {
-            let name = entry.expect("an entry").file_name();
-            name.to_string_lossy().starts_with("echo_args")
-        });
-    assert!(built, "echo-args was compiled in {}", deps.display());
+    let compiled = support::compiled(&dirs[0].join("debug"));
+    let built = compiled.iter().any(|path| {
+        path.file_name()
+            .is_some_and(|name| name.to_string_lossy().starts_with("echo_args"))
+    });
+    assert!(
+        built,
+        "echo-args was compiled in {}: {compiled:?}",
+        dirs[0].display()
+    );
 }
 
 /// Set up for every project, outside any repository, the user's Cargo
@@ -603,6 +607,25 @@ fn du(path: &Path) -> u64 {
     }
 }
 
+/// Every file under `dir`, with its size; links are not followed.
+fn files_under(dir: &Path) -> Vec<(PathBuf, u64)> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut files = Vec::new();
+    for entry in entries.filter_map(Result::ok) {
+        let Ok(metadata) = std::fs::symlink_metadata(entry.path()) else {
+            continue;
+        };
+        if metadata.is_dir() {
+            files.extend(files_under(&entry.path()));
+        } else if metadata.is_file() {
+            files.push((entry.path(), metadata.len()));
+        }
+    }
+    files
+}
+
 /// The sizes a listed directory gives, by category.
 fn categories(dir: &Value) -> [(&'static str, u64); 6] {
     let size = |name: &str| {
@@ -620,13 +643,37 @@ fn categories(dir: &Value) -> [(&'static str, u64); 6] {
     ]
 }
 
-/// Sizes by category of a build directory: what cargo writes in the
-/// profile's `incremental/`, `deps/`, `build/` and `.fingerprint/`, and the
-/// rest.
+/// Sizes by category of a build directory, as docs/build-store.md gives
+/// them for either layout of its `debug` profile. Through cargo 1.99: the
+/// profile's `incremental/`, `deps/`, `build/` and `.fingerprint/`. From
+/// cargo 1.100, where `build/` holds a directory per unit: a unit's
+/// `fingerprint/` is freshness records; a build script's program, and the
+/// `out/` and `run/` of a build script's run, are build scripts; the rest
+/// of a unit's `out/` is compiled units. Everything else is the rest.
 fn build_dir_sizes(dir: &Path) -> [(&'static str, u64); 6] {
     let debug = dir.join("debug");
-    let [incremental, deps, build_scripts, fingerprints] =
-        ["incremental", "deps", "build", ".fingerprint"].map(|name| du(&debug.join(name)));
+    let units = support::unit_dirs(&debug);
+    let incremental = du(&debug.join("incremental"));
+    let mut deps = du(&debug.join("deps"));
+    let mut fingerprints = du(&debug.join(".fingerprint"));
+    let mut build_scripts =
+        du(&debug.join("build")) - units.iter().map(|unit| du(unit)).sum::<u64>();
+    for unit in &units {
+        fingerprints += du(&unit.join("fingerprint"));
+        let run = unit.join("run");
+        build_scripts += du(&run);
+        for (path, size) in files_under(&unit.join("out")) {
+            let script = run.is_dir()
+                || path
+                    .file_name()
+                    .is_some_and(|name| name.to_string_lossy().starts_with("build_script_"));
+            *(if script {
+                &mut build_scripts
+            } else {
+                &mut deps
+            }) += size;
+        }
+    }
     let other = du(dir) - incremental - deps - build_scripts - fingerprints;
     [
         ("incremental", incremental),

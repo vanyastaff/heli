@@ -1,5 +1,47 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- **The build store works with cargo 1.100's build-directory layout.**
+  cargo 1.100 keeps a directory per unit (`<profile>/build/<package>/<hash>/`
+  with `fingerprint/`, `out/` and `run/`) where it kept `deps/` and
+  `.fingerprint/`. With it:
+  - a build directory heli did not start a run in (bare cargo, nested cargo
+    in tests) stayed `unknown`: heli found no profile directory to read its
+    workspace from;
+  - recycling a removed worktree's build directory invalidated nothing: the
+    path scan found no dep-info, so units kept the donor's `OUT_DIR` and
+    `CARGO_MANIFEST_DIR`;
+  - `status` and `gc` counted everything a build wrote as build scripts.
+  Both layouts are read, also side by side in one build directory.
+- **A check in one build directory no longer makes the others compile
+  again** (`[store] shared_crates = true`). cargo sets the time of what
+  `cargo check` and clippy wrote once the compiler exits (since 1.90). The
+  file was one hard link shared by every build directory, so each check
+  changed it for all of them, and their next check compiled every
+  dependent crate again. What a check wrote is now copied into the build
+  directory; libraries a build links stay hard links.
+- **A shared crate whose name starts with `lib`** (`libc`, `libm`,
+  `libloading`) was compiled again on every build, with everything that
+  depends on it: its dep-info file was not kept with the entry, so cargo
+  never found the crate fresh.
+- **Shared crates work with cargo 1.100's build-directory layout**
+  (`[store] shared_crates = true`). cargo 1.100 builds each unit in
+  `<profile>/build/<package>/<hash>`, names a build script's files without a
+  hash, and keeps what a build script printed in `run/stdout`. Three things
+  went wrong with it:
+  - after a shared crate with a build script was linked into a second build
+    directory, the next build there compiled that crate and everything
+    depending on it again, every time;
+  - the build scripts of registry crates were never shared;
+  - a package named with two hex digits (`cc`) was kept in a `.crates`
+    directory inside each build directory, so no other build directory
+    linked it. Those directories (`<build directory>/<profile>/build/.crates`)
+    are no longer written; delete them, or let eviction take the build
+    directory.
+
 ## 0.0.7
 
 After a manual upgrade, run `cargo heli restart`; `cargo heli self-upgrade`

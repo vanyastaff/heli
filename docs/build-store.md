@@ -125,7 +125,14 @@ each registered workspace's volume, where it exists.
 
 **Sizes.** A file's category follows from its path in a profile directory
 (`<profile>/`, or `<triple>/<profile>/`, a triple always holding a `-`):
-`incremental/`, `deps/`, `build/` (build scripts) and `.fingerprint/`. In a
+`incremental/`, `deps/`, `build/` (build scripts) and `.fingerprint/`.
+From cargo 1.100 a profile keeps a directory per unit,
+`build/<package>/<hash>/`, and no `deps/` or `.fingerprint/`: a unit's
+`fingerprint/` counts as fingerprints, and its `out/` as deps, except a
+build script's program (`build_script_*`) and the `out/` and `run/`
+of a build script's run, which count as build scripts. A build directory
+that outlives a toolchain update holds both forms, and each file counts by
+the form it is in. In a
 registered `target/` directory, what a `[store] tool_caches` pattern names
 counts as tool caches; nothing is a tool cache by default. The rest is
 other. Sizes are file lengths; links are never followed, and a final
@@ -627,8 +634,11 @@ and what depends on them. This applies in both modes below.
   `build-dir` places it in a store heli manages. A value that lists paths
   (`PATH`-like) is also looked at path by path. Any variable counts, not
   only cargo's.
-- **Where cargo keeps them** (cargo 1.99, checked by experiment), in each
-  profile directory (`<profile>/` or `<triple>/<profile>/`): rustc's
+- **Where cargo keeps them**, in each profile directory (`<profile>/` or
+  `<triple>/<profile>/`). From cargo 1.100 a unit has a directory of its
+  own, `build/<package>/<hash>/`: rustc's dep-info is in its `out/`, and
+  its fingerprint is `fingerprint/` beside it, so one names the other.
+  Through cargo 1.99 (checked by experiment): rustc's
   dep-info is `deps/<crate>-<hash>.d`, `examples/<crate>-<hash>.d`, or for a
   build script `build/<package>-<hash>/build_script_build-<hash>.d`; the
   unit's fingerprint is `.fingerprint/<package>-<hash>/`, with the same hash
@@ -765,11 +775,17 @@ when all of these hold, and otherwise runs rustc unchanged:
 
 - cargo capped its lints (`--cap-lints allow`), which it does for every
   package that is not a local one: registry, git and vendored crates;
-- it is not incremental, and has `--crate-name`, `-C extra-filename`,
-  `--out-dir` and a root source file inside `CARGO_MANIFEST_DIR`;
+- it is not incremental, and has `--crate-name`, `--out-dir` and a root
+  source file inside `CARGO_MANIFEST_DIR`. Its files are named for the
+  crate and cargo's `-C extra-filename`, or for the crate alone when cargo
+  gives none: from cargo 1.100 a build script is `build_script_build.exe`
+  in a directory of its own;
 - its build directory is one of a store's, `<store>/<2 hex>/<hex>`
   (`build-dir = "<store>/{workspace-path-hash}"`, as [placement](#placement)
-  sets it).
+  sets it). From cargo 1.100 a unit is built in
+  `<profile>/build/<package>/<hash>`, which has that shape when the
+  package's name is two hex digits (`cc`); the build directory is the
+  outer one.
 
 Its key is a SHA-256 of what decides the output: `rustc -vV`, the
 arguments with the build directory replaced by a placeholder, the digest
@@ -790,7 +806,16 @@ dep-info's `env-dep` lines) and `used`, touched on each use.
   have seen. Linked files keep the entry's mtime; when a dependency in this
   build directory is newer than the entry (built after it), the files are
   copied with the current time instead, so that cargo's freshness check,
-  which compares mtimes, finds them fresh.
+  which compares mtimes, finds them fresh. The package's build script ran
+  in this build directory after the entry was built, so the file cargo
+  keeps its output in (`output`, or `run/stdout` from cargo 1.100) gets
+  the entry's time: otherwise the next build compiles the package and
+  everything that depends on it again. What `cargo check` and clippy ask
+  for (metadata, and nothing to link) is copied on a hit: cargo sets that
+  file's time once the compiler exits (since 1.90), and the time of a
+  linked file would change in every build directory, each of which would
+  then find its dependents stale. Only the build directory that compiled
+  the entry links it.
 - **Miss**: one compilation per key at a time (a lock in
   `.crates/.locks`); the others wait, then hit. rustc writes to a staging
   directory, and each artifact is linked into `--out-dir` the moment rustc
@@ -805,7 +830,10 @@ Accounting counts an entry's files once, in `.crates/`, by link count:
 `status` shows what no build directory links (`crates` in the `disk`
 line, `disk.crates` in its JSON), and `gc` lists each entry as `crate`,
 `live` while a build directory links it. A crate entry counts toward B,
-and [eviction](#eviction) takes it by tier 8.
+and [eviction](#eviction) takes it by tier 8. An entry of a check is
+linked only by the build directory that compiled it, and by none once
+that directory is gone: the others hold copies, so it saves their time,
+not their disk.
 
 ## Dependency epochs
 

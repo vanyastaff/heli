@@ -24,33 +24,53 @@ fn quoted(path: &Path) -> String {
     serde_json::to_string(&path.to_string_lossy()).expect("a JSON string")
 }
 
-/// A vendored package `heli-shared-dep` with a build script, as a Cargo
-/// directory source in `<fixture>/vendor`.
+/// The vendored packages, as a Cargo directory source in `<fixture>/vendor`:
+/// `heli-shared-dep`, with a build script, and `cc`, which that build script
+/// uses, as the build scripts of real crates do.
 fn vendor(fixture: &Fixture) -> PathBuf {
     let root = fixture.path("vendor");
-    let package = root.join("heli-shared-dep");
-    let files = [
-        (
-            "Cargo.toml",
-            "[package]\nname='heli-shared-dep'\nversion='1.0.0'\nedition='2021'\nbuild='build.rs'\n",
-        ),
-        (
-            "build.rs",
-            "fn main() {\n    let out = std::env::var(\"OUT_DIR\").unwrap();\n    \
-             std::fs::write(format!(\"{out}/generated.rs\"), \"pub const GENERATED: u32 = 5;\").unwrap();\n    \
-             println!(\"cargo::rustc-env=HELI_SHARED_DEP=7\");\n}\n",
-        ),
-        (
-            "src/lib.rs",
-            "include!(concat!(env!(\"OUT_DIR\"), \"/generated.rs\"));\n\
-             pub fn value() -> u32 { GENERATED + env!(\"HELI_SHARED_DEP\").parse::<u32>().unwrap() }\n",
-        ),
-    ];
+    vendored(
+        &root.join("cc"),
+        &[
+            (
+                "Cargo.toml",
+                "[package]\nname='cc'\nversion='1.0.0'\nedition='2021'\n",
+            ),
+            ("src/lib.rs", "pub fn generated() -> u32 { 5 }\n"),
+        ],
+    );
+    vendored(
+        &root.join("heli-shared-dep"),
+        &[
+            (
+                "Cargo.toml",
+                "[package]\nname='heli-shared-dep'\nversion='1.0.0'\nedition='2021'\nbuild='build.rs'\n\
+                 [build-dependencies]\ncc='=1.0.0'\n",
+            ),
+            (
+                "build.rs",
+                "fn main() {\n    let out = std::env::var(\"OUT_DIR\").unwrap();\n    \
+                 let generated = format!(\"pub const GENERATED: u32 = {};\", cc::generated());\n    \
+                 std::fs::write(format!(\"{out}/generated.rs\"), generated).unwrap();\n    \
+                 println!(\"cargo::rustc-env=HELI_SHARED_DEP=7\");\n}\n",
+            ),
+            (
+                "src/lib.rs",
+                "include!(concat!(env!(\"OUT_DIR\"), \"/generated.rs\"));\n\
+                 pub fn value() -> u32 { GENERATED + env!(\"HELI_SHARED_DEP\").parse::<u32>().unwrap() }\n",
+            ),
+        ],
+    );
+    root
+}
+
+/// Writes the vendored package in `package`: `files`, and their checksums.
+fn vendored(package: &Path, files: &[(&str, &str)]) {
     let mut checksums = serde_json::Map::new();
     for (name, text) in files {
         write(&package.join(name), text);
         checksums.insert(
-            name.to_owned(),
+            (*name).to_owned(),
             format!("{:x}", Sha256::digest(text.as_bytes())).into(),
         );
     }
@@ -62,22 +82,32 @@ fn vendor(fixture: &Fixture) -> PathBuf {
         })
         .to_string(),
     );
-    root
 }
 
-/// A project `name` that depends on the vendored package, with its own
-/// repository, building into the store.
+/// A project `name` that depends on the vendored package
+/// `heli-shared-dep`, with its own repository, building into the store.
 fn project(fixture: &Fixture, name: &str, vendor: &Path) -> PathBuf {
+    project_on(fixture, name, vendor, "heli-shared-dep")
+}
+
+/// A project `name` that depends on the vendored package `dependency`,
+/// with its own repository, building into the store.
+fn project_on(fixture: &Fixture, name: &str, vendor: &Path, dependency: &str) -> PathBuf {
     let root = fixture.path(name);
     write(
         &root.join("Cargo.toml"),
-        "[workspace]\n[package]\nname='consumer'\nversion='0.1.0'\nedition='2021'\n\
-         [dependencies]\nheli-shared-dep='=1.0.0'\n",
+        format!(
+            "[workspace]\n[package]\nname='consumer'\nversion='0.1.0'\nedition='2021'\n\
+             [dependencies]\n{dependency}='=1.0.0'\n"
+        ),
     );
     write(
         &root.join("src/lib.rs"),
-        "pub fn value() -> u32 { heli_shared_dep::value() }\n\
-         #[test] fn reads_the_dependency() { assert_eq!(value(), 12); }\n",
+        format!(
+            "pub fn value() -> u32 {{ {}::value() }}\n\
+             #[test] fn reads_the_dependency() {{ assert_eq!(value(), 12); }}\n",
+            dependency.replace('-', "_")
+        ),
     );
     let build_dir = fixture.path("store").join("{workspace-path-hash}");
     write(
@@ -130,8 +160,14 @@ fn entries(store: &Path) -> Vec<(PathBuf, Value)> {
     entries
 }
 
-/// The files in the build directories of `store` named `name`, a prefix.
+/// The libraries in the build directories of `store` named `name`, a prefix.
 fn built(store: &Path, prefix: &str) -> Vec<PathBuf> {
+    artifacts(store, prefix, ".rlib")
+}
+
+/// The files in the build directories of `store` whose names start with
+/// `prefix` and end with `suffix`.
+fn artifacts(store: &Path, prefix: &str, suffix: &str) -> Vec<PathBuf> {
     let mut found = Vec::new();
     let mut pending = vec![store.to_path_buf()];
     while let Some(dir) = pending.pop() {
@@ -146,7 +182,7 @@ fn built(store: &Path, prefix: &str) -> Vec<PathBuf> {
             }
             if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
                 pending.push(path);
-            } else if name.starts_with(prefix) && name.ends_with(".rlib") {
+            } else if name.starts_with(prefix) && name.ends_with(suffix) {
                 found.push(path);
             }
         }
@@ -237,6 +273,114 @@ fn a_dependency_is_compiled_once_and_linked_into_every_build_directory() {
         .clone();
     assert_eq!(listed["kind"], "crate", "{listing}");
     assert_eq!(listed["state"], "live", "{listing}");
+}
+
+/// The directories named `.crates` below the build directories of `store`:
+/// entries a build directory keeps to itself, which no other can link.
+fn private_entries(store: &Path) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    let mut pending: Vec<PathBuf> = std::fs::read_dir(store)
+        .expect("read the store")
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .filter(|path| path.file_name().is_some_and(|name| name != ".crates"))
+        .collect();
+    while let Some(dir) = pending.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.filter_map(Result::ok) {
+            if !entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+                continue;
+            }
+            if entry.file_name() == ".crates" {
+                found.push(entry.path());
+            } else {
+                pending.push(entry.path());
+            }
+        }
+    }
+    found.sort();
+    found
+}
+
+/// cargo 1.100 keeps each unit in a directory named for its package, and
+/// names a build script's files without a hash. A package named with two
+/// hex digits (`cc`) and a build script are compiled once all the same, and
+/// the build script each build directory links runs there.
+#[test]
+fn a_build_script_and_a_two_hex_digit_package_are_compiled_once() {
+    let fixture = Fixture::new("basic");
+    let store = fixture.path("store");
+    fixture.configure(&format!(
+        "[store]\npaths = ['{}']\nshared_crates = true\n",
+        store.display()
+    ));
+    let vendor = vendor(&fixture);
+    let first = project(&fixture, "first", &vendor);
+    let second = project(&fixture, "second", &vendor);
+
+    heli_in(&fixture, &first, &["build", "--quiet"]);
+    heli_in(&fixture, &second, &["build", "--quiet"]);
+
+    let entries = entries(&store);
+    let named = |name: &str| {
+        entries
+            .iter()
+            .filter(|(_, meta)| meta["crate_name"] == name)
+            .count()
+    };
+    assert_eq!(named("cc"), 1, "{entries:?}");
+    assert_eq!(named("build_script_build"), 1, "{entries:?}");
+    assert_eq!(private_entries(&store), Vec::<PathBuf>::new());
+
+    heli_in(&fixture, &first, &["test", "--quiet"]);
+    heli_in(&fixture, &second, &["test", "--quiet"]);
+}
+
+/// cargo sets the time of what a check wrote once the compiler exits. A
+/// check in one build directory must leave the others as they were: a
+/// check there again compiles nothing.
+#[test]
+fn a_check_in_one_build_directory_leaves_the_others_fresh() {
+    let fixture = Fixture::new("basic");
+    let store = fixture.path("store");
+    fixture.configure(&format!(
+        "[store]\npaths = ['{}']\nshared_crates = true\n",
+        store.display()
+    ));
+    let vendor = vendor(&fixture);
+    let first = project(&fixture, "first", &vendor);
+    let second = project(&fixture, "second", &vendor);
+    let times = |store: &Path| -> Vec<std::time::SystemTime> {
+        let consumers = artifacts(store, "libconsumer-", ".rmeta");
+        assert_eq!(consumers.len(), 2, "{consumers:?}");
+        consumers
+            .iter()
+            .map(|path| {
+                std::fs::metadata(path)
+                    .and_then(|meta| meta.modified())
+                    .expect("a time")
+            })
+            .collect()
+    };
+
+    heli_in(&fixture, &first, &["check", "--quiet"]);
+    heli_in(&fixture, &second, &["check", "--quiet"]);
+    let shared = entries(&store)
+        .iter()
+        .filter(|(_, meta)| meta["crate_name"] == "heli_shared_dep")
+        .count();
+    assert_eq!(shared, 1, "the dependency is checked once");
+    let checked = times(&store);
+
+    heli_in(&fixture, &first, &["check", "--quiet"]);
+    heli_in(&fixture, &second, &["check", "--quiet"]);
+    assert_eq!(
+        checked,
+        times(&store),
+        "a check again checked the consumers"
+    );
 }
 
 /// Without the setting, nothing is shared.

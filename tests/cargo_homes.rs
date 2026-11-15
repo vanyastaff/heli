@@ -615,15 +615,10 @@ fn native_isolated_fallback_keeps_runtime_ownership_after_client_loss() {
 
     let deadline = Instant::now() + Duration::from_secs(40);
     let has_metadata = || {
-        std::fs::read_dir(target.join("debug/deps"))
-            .into_iter()
-            .flatten()
-            .filter_map(Result::ok)
-            .any(|entry| {
-                let name = entry.file_name();
-                let name = name.to_string_lossy();
-                name.starts_with("libcargo_home_canary-") && name.ends_with(".rmeta")
-            })
+        support::compiled(&target.join("debug")).iter().any(|path| {
+            let name = path.file_name().unwrap_or_default().to_string_lossy();
+            name.starts_with("libcargo_home_canary-") && name.ends_with(".rmeta")
+        })
     };
     while !has_metadata() {
         assert!(

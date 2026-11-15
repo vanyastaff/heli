@@ -478,7 +478,10 @@ fn the_tiers_come_in_order_oldest_first() {
         assert!(!path.exists(), "{} is still there", path.display());
     }
     for (worktree, build) in [young, younger_idle] {
-        assert!(build.join("debug").join("deps").is_dir(), "deps/ stays");
+        assert!(
+            compiled_stays(&build.join("debug")),
+            "what cargo compiled stays"
+        );
         assert!(worktree.join("target").join("debug").is_dir());
     }
     let logged: Vec<(u64, PathBuf)> = fixture
@@ -722,7 +725,7 @@ fn a_busy_directory_is_never_touched() {
         "nothing of a busy directory: {done}"
     );
     assert!(unit.is_dir(), "the busy directory's old unit stays");
-    assert!(build.join("debug").join("deps").is_dir());
+    assert!(compiled_stays(&build.join("debug")));
 
     let after = gc(&fixture, &["gc", "--dry-run"]);
     let planned = victims(&after);
@@ -802,7 +805,10 @@ fn an_unknown_build_directory_goes_whole_once_untouched_for_unknown_hours() {
     );
 
     gc(&fixture, &["gc"]);
-    assert!(build.join("debug").join("deps").is_dir(), "deps/ stays");
+    assert!(
+        compiled_stays(&build.join("debug")),
+        "what cargo compiled stays"
+    );
     assert!(!incremental(build).exists());
 
     // Untouched for longer than unknown_hours (1 h by default), it goes
@@ -1224,7 +1230,10 @@ fn the_daemon_evicts_when_over_budget() {
                 && shown.contains(&format!("evicted {}", logged.len()))),
         "{stdout}"
     );
-    assert!(build.join("debug").join("deps").is_dir(), "deps/ stays");
+    assert!(
+        compiled_stays(&build.join("debug")),
+        "what cargo compiled stays"
+    );
     wait_for("the daemon to empty the trash", || {
         trash_left(&fixture).is_empty().then_some(())
     });
@@ -1620,7 +1629,10 @@ fn a_target_directory_loses_only_its_incremental_caches() {
     let done = gc(&fixture, &["gc"]);
     assert_eq!(in_order(&done), expected, "{done}");
     assert_eq!(done["skipped"], serde_json::json!([]), "{done}");
-    assert!(target.join("debug").join("deps").is_dir(), "deps/ stays");
+    assert!(
+        compiled_stays(&target.join("debug")),
+        "what cargo compiled stays"
+    );
     assert!(
         !target.join(".heli-trash").exists(),
         "the trash is gone once empty"
@@ -1721,7 +1733,10 @@ fn over_budget_gc_evicts_units_untouched_for_a_day() {
     assert_eq!(victims(&done), [(1, spelled(&old))], "{done}");
     assert!(!old.exists(), "the old unit is evicted");
     assert!(young.is_dir(), "a unit untouched for 23 hours stays");
-    assert!(build.join("debug").join("deps").is_dir(), "deps/ stays");
+    assert!(
+        compiled_stays(&build.join("debug")),
+        "what cargo compiled stays"
+    );
     assert_eq!(trash_left(&fixture), Vec::<PathBuf>::new());
     let evictions = fixture.events_named("evict");
     assert_eq!(evictions.len(), 1, "{evictions:?}");
@@ -1954,6 +1969,12 @@ fn separated_target(fixture: &Fixture) -> PathBuf {
     target
 }
 
+/// Whether the profile directory `profile` holds what cargo compiled, in
+/// either layout (`deps/` through cargo 1.99, a unit's `out/` from 1.100).
+fn compiled_stays(profile: &Path) -> bool {
+    !support::compiled(profile).is_empty()
+}
+
 /// The intermediates `separated_target` left in `target`, as tier 6 victims
 /// in order.
 fn superseded_victims(target: &Path, names: &[&str]) -> Vec<(u64, PathBuf)> {
@@ -1992,9 +2013,11 @@ fn superseded_intermediates_are_reported_and_reclaimed() {
     configure(&fixture, "");
     let target = separated_target(&fixture);
     let debug = target.join("debug");
-    assert!(debug.join("deps").is_dir() && debug.join("incremental").is_dir());
+    assert!(compiled_stays(&debug) && debug.join("incremental").is_dir());
     // Written after the move: later than its second, which a fast build
-    // and this write can share.
+    // and this write can share. cargo 1.100 keeps no `.fingerprint/`; one
+    // written after the move is not superseded either way.
+    std::fs::create_dir_all(debug.join(".fingerprint")).expect("create .fingerprint/");
     let late = debug.join(".fingerprint").join("late.bin");
     std::fs::write(&late, [0u8; 10]).expect("write after the move");
     set_times(&late, now() + 60);

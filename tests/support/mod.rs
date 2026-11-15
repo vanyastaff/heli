@@ -1199,3 +1199,59 @@ pub fn within_one_second(dated: &[PathBuf], mut steps: impl FnMut()) {
     }
     panic!("the steps never fitted in one second");
 }
+
+/// The directories of the units cargo keeps one for in the profile
+/// directory `profile`: from cargo 1.100, `build/<package>/<hash>/`, each
+/// with a `fingerprint/`. Through cargo 1.99 there is none.
+pub fn unit_dirs(profile: &Path) -> Vec<PathBuf> {
+    let mut units: Vec<PathBuf> = entries_of(&profile.join("build"), true)
+        .iter()
+        .flat_map(|package| entries_of(package, true))
+        .filter(|unit| unit.join("fingerprint").is_dir())
+        .collect();
+    units.sort();
+    units
+}
+
+/// The files rustc wrote for the units of the profile directory `profile`,
+/// whichever way cargo lays it out: in `deps/` through cargo 1.99, in each
+/// unit's `out/` from 1.100.
+pub fn compiled(profile: &Path) -> Vec<PathBuf> {
+    let mut compiled = entries_of(&profile.join("deps"), false);
+    for unit in unit_dirs(profile) {
+        compiled.extend(entries_of(&unit.join("out"), false));
+    }
+    compiled.sort();
+    compiled
+}
+
+/// The directories cargo keeps the freshness records of the units of
+/// `profile` in: each `.fingerprint/<package>-<hash>/` through cargo 1.99,
+/// each unit's `fingerprint/` from 1.100.
+pub fn fingerprint_dirs(profile: &Path) -> Vec<PathBuf> {
+    let mut dirs = entries_of(&profile.join(".fingerprint"), true);
+    dirs.extend(
+        unit_dirs(profile)
+            .into_iter()
+            .map(|unit| unit.join("fingerprint")),
+    );
+    dirs.sort();
+    dirs
+}
+
+/// The directories (`dirs`) or the files in `dir`; none when it is absent.
+fn entries_of(dir: &Path, dirs: bool) -> Vec<PathBuf> {
+    std::fs::read_dir(dir)
+        .map(|entries| {
+            entries
+                .filter_map(Result::ok)
+                .filter(|entry| {
+                    entry
+                        .file_type()
+                        .is_ok_and(|kind| if dirs { kind.is_dir() } else { kind.is_file() })
+                })
+                .map(|entry| entry.path())
+                .collect()
+        })
+        .unwrap_or_default()
+}

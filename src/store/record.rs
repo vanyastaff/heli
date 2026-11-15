@@ -229,16 +229,18 @@ pub struct LastBuild {
 /// rustc's `incremental/` caches, which no freshness decision reads.
 pub fn last_build(build_dir: &Path) -> io::Result<LastBuild> {
     let mut last = LastBuild::default();
-    newest(build_dir, true, &mut last)?;
+    let profiles = super::layout::profiles(build_dir);
+    newest(build_dir, true, &profiles, &mut last)?;
     Ok(last)
 }
 
 /// Takes the modification time of each file in `dir` into `last`, leaving
-/// out heli's `.heli/` at the `top` and the `incremental/` of each profile
-/// directory. Links are not followed. An error, which may hide a newer
-/// file, is one.
-fn newest(dir: &Path, top: bool, last: &mut LastBuild) -> io::Result<()> {
-    let profile = dir.join(".fingerprint").is_dir();
+/// out heli's `.heli/` at the `top` and the `incremental/` of each of the
+/// build directory's `profiles`: a directory of that name elsewhere (a
+/// package's, a build script's) is read. Links are not followed. An error,
+/// which may hide a newer file, is one.
+fn newest(dir: &Path, top: bool, profiles: &[PathBuf], last: &mut LastBuild) -> io::Result<()> {
+    let profile = profiles.iter().any(|profile| profile == dir);
     for entry in std::fs::read_dir(dir)? {
         let entry = entry?;
         let name = entry.file_name();
@@ -246,7 +248,7 @@ fn newest(dir: &Path, top: bool, last: &mut LastBuild) -> io::Result<()> {
         if kind.is_dir() {
             let skipped = (top && name == ".heli") || (profile && name == "incremental");
             if !skipped {
-                newest(&entry.path(), false, last)?;
+                newest(&entry.path(), false, profiles, last)?;
             }
         } else {
             // From the file, not its directory entry (see the module docs).

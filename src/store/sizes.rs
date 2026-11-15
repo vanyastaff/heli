@@ -8,6 +8,12 @@
 //! - `deps/`: compiled units;
 //! - `build/`: build scripts and their output;
 //! - `.fingerprint/`: cargo's freshness records;
+//! - from cargo 1.100, which keeps a directory per unit
+//!   (`build/<package>/<hash>/`, `super::layout`): its `fingerprint/` is
+//!   freshness records; its `out/` is compiled units, except a build
+//!   script's program (`build_script_*`) and the `out/` of a build
+//!   script's run (the one beside `run/`), which are build scripts like
+//!   `run/` itself;
 //! - tool caches: in a `target/` directory only, the paths the
 //!   configuration's patterns name (`[store] tool_caches`) and nothing else;
 //!   a pattern's components match the path's first ones, `*` and `?`
@@ -24,6 +30,8 @@ use std::ops::AddAssign;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
+
+use super::layout;
 
 /// Bytes, by category.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -44,6 +52,9 @@ enum Category {
     Fingerprints,
     ToolCaches,
     Other,
+    /// What rustc wrote for a unit, from cargo 1.100 (`out/`): a build
+    /// script's program is a build script, the rest compiled units.
+    Outputs,
 }
 
 impl Sizes {
@@ -59,7 +70,7 @@ impl Sizes {
     fn add(&mut self, category: Category, bytes: u64) {
         let slot = match category {
             Category::Incremental => &mut self.incremental,
-            Category::Deps => &mut self.deps,
+            Category::Deps | Category::Outputs => &mut self.deps,
             Category::BuildScripts => &mut self.build_scripts,
             Category::Fingerprints => &mut self.fingerprints,
             Category::ToolCaches => &mut self.tool_caches,
@@ -102,8 +113,9 @@ pub fn scan(root: &Path, tool_caches: &[String]) -> Sizes {
         .iter()
         .map(|pattern| pattern.split('/').filter(|part| !part.is_empty()).collect())
         .collect();
-    // Below this depth, a path's category no longer changes.
-    let deciding = patterns.iter().map(Vec::len).max().unwrap_or(0).max(3);
+    // Below this depth, a path's category no longer changes: a unit's
+    // directories are `<triple>/<profile>/build/<package>/<hash>/<kind>`.
+    let deciding = patterns.iter().map(Vec::len).max().unwrap_or(0).max(6);
     let mut sizes = Sizes::default();
     // Each directory to read, with its path below `root` while that may
     // still decide its category, else the category it has.
@@ -127,6 +139,12 @@ pub fn scan(root: &Path, tool_caches: &[String]) -> Sizes {
                     let mut components = above.clone();
                     components.push(entry.file_name().to_string_lossy().into_owned());
                     match category(&components, &patterns) {
+                        // The `OUT_DIR` of a build script's run.
+                        Some(Category::Outputs)
+                            if super::is_real_dir(&dir.join(layout::UNIT_RUN)) =>
+                        {
+                            Err(Category::BuildScripts)
+                        }
                         Some(category) => Err(category),
                         None if components.len() >= deciding => Err(Category::Other),
                         None => Ok(components),
@@ -137,7 +155,14 @@ pub fn scan(root: &Path, tool_caches: &[String]) -> Sizes {
                 pending.push((entry.path(), place));
             } else if kind.is_file() {
                 let bytes = entry.metadata().map_or(0, |metadata| metadata.len());
-                sizes.add(place.err().unwrap_or(Category::Other), bytes);
+                let category = match place.err().unwrap_or(Category::Other) {
+                    Category::Outputs if is_script_program(&entry.file_name()) => {
+                        Category::BuildScripts
+                    }
+                    Category::Outputs => Category::Deps,
+                    category => category,
+                };
+                sizes.add(category, bytes);
             }
         }
     }
@@ -157,18 +182,50 @@ fn category(components: &[String], patterns: &[Vec<&str>]) -> Option<Category> {
     if tool_cache {
         return Some(Category::ToolCaches);
     }
-    let of = |name: &str| match name {
+    // A name with a `-` is a triple unless what it holds says it is a
+    // profile (a custom profile's name may have one too).
+    let below = components.get(1..)?;
+    let profile = matches!(
+        below.first()?.as_str(),
+        "incremental" | "deps" | layout::FINGERPRINTS | layout::UNITS
+    );
+    let triple = components.first().is_some_and(|first| first.contains('-'));
+    if profile || !triple {
+        in_profile(below)
+    } else {
+        in_profile(below.get(1..)?)
+    }
+}
+
+/// The category of the path whose components below a profile directory
+/// are `below`, if they decide it.
+fn in_profile(below: &[String]) -> Option<Category> {
+    match below.first()?.as_str() {
         "incremental" => Some(Category::Incremental),
         "deps" => Some(Category::Deps),
-        "build" => Some(Category::BuildScripts),
-        ".fingerprint" => Some(Category::Fingerprints),
+        layout::FINGERPRINTS => Some(Category::Fingerprints),
+        layout::UNITS => match below {
+            // `build/<package>/<hash>/<kind>`, from cargo 1.100.
+            [_, _, hash, kind, ..] if layout::is_unit_hash(hash) => Some(match kind.as_str() {
+                layout::UNIT_FINGERPRINT => Category::Fingerprints,
+                layout::UNIT_OUT => Category::Outputs,
+                _ => Category::BuildScripts,
+            }),
+            // `build`, `build/<package>` and a unit's directory: what is in
+            // them decides.
+            [_] | [_, _] => None,
+            [_, _, hash] if layout::is_unit_hash(hash) => None,
+            // `build/<package>-<hash>/`, a build script through cargo 1.99.
+            _ => Some(Category::BuildScripts),
+        },
         _ => None,
-    };
-    let triple = components.first().is_some_and(|first| first.contains('-'));
-    components
-        .get(1)
-        .and_then(|name| of(name))
-        .or_else(|| triple.then(|| components.get(2).and_then(|name| of(name)))?)
+    }
+}
+
+/// Whether `name` is a build script's program as rustc names it
+/// (`build_script_build.exe`, `build_script_build-<hash>.d`).
+fn is_script_program(name: &std::ffi::OsStr) -> bool {
+    name.to_string_lossy().starts_with("build_script_")
 }
 
 /// Whether `text` matches `pattern`: `*` matches any run of characters,
@@ -204,4 +261,155 @@ pub fn glob(pattern: &str, text: &str) -> bool {
         reachable = next;
     }
     reachable[pattern.len()]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Writes `bytes` zero bytes to `path` below `root`.
+    fn file(root: &Path, path: &str, bytes: usize) {
+        let path = root.join(path);
+        std::fs::create_dir_all(path.parent().expect("a parent")).expect("create a directory");
+        std::fs::write(path, vec![0u8; bytes]).expect("write a file");
+    }
+
+    #[test]
+    fn a_profile_through_cargo_1_99_is_sized_by_its_directories() {
+        let dir = tempfile::tempdir().expect("dir");
+        let root = dir.path();
+        file(root, "debug/incremental/app-1/s-1/a.o", 1);
+        file(root, "debug/deps/libapp-0123456789abcdef.rlib", 2);
+        file(
+            root,
+            "debug/build/app-0123456789abcdef/build_script_build-0123456789abcdef.exe",
+            4,
+        );
+        file(root, "debug/build/app-0123456789abcdef/out/generated.rs", 8);
+        file(root, "debug/build/app-0123456789abcdef/output", 16);
+        file(root, "debug/.fingerprint/app-0123456789abcdef/lib-app", 32);
+        file(root, "debug/app.exe", 64);
+        file(
+            root,
+            "aarch64-apple-ios/debug/deps/libapp-0123456789abcdef.rlib",
+            128,
+        );
+        file(root, ".rustc_info.json", 256);
+        assert_eq!(
+            scan(root, &[]),
+            Sizes {
+                incremental: 1,
+                deps: 2 + 128,
+                build_scripts: 4 + 8 + 16,
+                fingerprints: 32,
+                tool_caches: 0,
+                other: 64 + 256,
+            }
+        );
+    }
+
+    /// A build directory that outlived a toolchain update holds both forms
+    /// in one profile, and a custom profile's name may hold a `-`.
+    #[test]
+    fn both_forms_in_one_profile_are_each_sized_by_their_own() {
+        let dir = tempfile::tempdir().expect("dir");
+        let root = dir.path();
+        file(root, "debug/deps/libapp-0123456789abcdef.rlib", 1);
+        file(root, "debug/.fingerprint/app-0123456789abcdef/lib-app", 2);
+        file(root, "debug/build/app-0123456789abcdef/out/generated.rs", 4);
+        file(
+            root,
+            "debug/build/app/0123456789abcdef/out/libapp-0123456789abcdef.rlib",
+            8,
+        );
+        file(
+            root,
+            "debug/build/app/0123456789abcdef/fingerprint/lib-app",
+            16,
+        );
+        // Packages named as cargo's own directories, in a dashed profile.
+        file(
+            root,
+            "release-lto/build/deps/0123456789abcdef/fingerprint/lib-deps",
+            32,
+        );
+        file(
+            root,
+            "release-lto/build/incremental/0123456789abcdef/run/stdout",
+            64,
+        );
+        assert_eq!(
+            scan(root, &[]),
+            Sizes {
+                incremental: 0,
+                deps: 1 + 8,
+                build_scripts: 4 + 64,
+                fingerprints: 2 + 16 + 32,
+                tool_caches: 0,
+                other: 0,
+            }
+        );
+    }
+
+    #[test]
+    fn a_profile_from_cargo_1_100_is_sized_by_what_each_unit_holds() {
+        let dir = tempfile::tempdir().expect("dir");
+        let root = dir.path();
+        file(root, "debug/incremental/app-1/s-1/a.o", 1);
+        // A library, a build script's program, and the script's run.
+        file(
+            root,
+            "debug/build/app/0123456789abcdef/out/libapp-0123456789abcdef.rlib",
+            2,
+        );
+        file(
+            root,
+            "debug/build/app/0123456789abcdef/fingerprint/lib-app",
+            4,
+        );
+        file(
+            root,
+            "debug/build/app/1123456789abcdef/out/build_script_build.exe",
+            8,
+        );
+        file(
+            root,
+            "debug/build/app/1123456789abcdef/fingerprint/build-script-build",
+            16,
+        );
+        file(
+            root,
+            "debug/build/app/2123456789abcdef/out/generated/deep.rs",
+            32,
+        );
+        file(root, "debug/build/app/2123456789abcdef/run/stdout", 64);
+        file(
+            root,
+            "debug/build/app/2123456789abcdef/fingerprint/run-build-script",
+            128,
+        );
+        // A package named with two hex digits, and a triple's profile.
+        file(
+            root,
+            "debug/build/cc/3123456789abcdef/out/libcc-3123456789abcdef.rlib",
+            256,
+        );
+        file(
+            root,
+            "aarch64-apple-ios/debug/build/app/4123456789abcdef/out/libapp-4123456789abcdef.rmeta",
+            512,
+        );
+        file(root, "debug/.cargo-build-lock", 1024);
+        assert_eq!(
+            scan(root, &[]),
+            Sizes {
+                incremental: 1,
+                deps: 2 + 256 + 512,
+                build_scripts: 8 + 32 + 64,
+                fingerprints: 4 + 16 + 128,
+                tool_caches: 0,
+                other: 1024,
+            }
+        );
+    }
 }

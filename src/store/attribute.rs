@@ -23,6 +23,7 @@
 use std::hash::{Hash, Hasher};
 use std::path::{Component, Path, PathBuf};
 
+use super::layout;
 use super::owner::{self, Owner};
 
 /// The object files read for paths, smallest first.
@@ -98,42 +99,27 @@ pub fn attribute(build_dir: &Path, now: u64) -> Option<Owner> {
     Some(owner)
 }
 
-/// When cargo last wrote in a profile directory of `build_dir`: the newest
-/// of its profiles' `.fingerprint/` directories.
+/// When cargo last added a unit in a profile directory of `build_dir`: the
+/// newest of the directories it keeps the units' freshness records in
+/// (`.fingerprint/`, or from cargo 1.100 `build/` and its packages).
 fn newest_build(build_dir: &Path) -> Option<std::time::SystemTime> {
-    profiles(build_dir)
+    layout::profiles(build_dir)
         .into_iter()
-        .filter_map(|profile| {
-            std::fs::metadata(profile.join(".fingerprint"))
-                .and_then(|meta| meta.modified())
-                .ok()
+        .flat_map(|profile| {
+            let units = profile.join(layout::UNITS);
+            let mut dirs = super::subdirs(&units);
+            dirs.extend([profile.join(layout::FINGERPRINTS), units]);
+            dirs
         })
+        .filter_map(|dir| std::fs::metadata(dir).and_then(|meta| meta.modified()).ok())
         .max()
-}
-
-/// The profile directories of `build_dir`: `<dir>/<profile>`, and
-/// `<dir>/<target triple>/<profile>`.
-fn profiles(build_dir: &Path) -> Vec<PathBuf> {
-    let mut profiles = Vec::new();
-    for dir in super::subdirs(build_dir) {
-        if dir.join(".fingerprint").is_dir() {
-            profiles.push(dir);
-        } else {
-            profiles.extend(
-                super::subdirs(&dir)
-                    .into_iter()
-                    .filter(|dir| dir.join(".fingerprint").is_dir()),
-            );
-        }
-    }
-    profiles
 }
 
 /// The absolute paths in the smallest object files of `build_dir`'s
 /// incremental sessions.
 fn object_paths(build_dir: &Path) -> Vec<PathBuf> {
     let mut objects = Vec::new();
-    for profile in profiles(build_dir) {
+    for profile in layout::profiles(build_dir) {
         for unit in super::subdirs(&profile.join("incremental")) {
             for session in super::subdirs(&unit) {
                 let Ok(entries) = std::fs::read_dir(&session) else {
@@ -288,9 +274,16 @@ mod tests {
     }
 
     /// A gone workspace is found in the directory cargo built it in, from
-    /// a path the object files hold.
+    /// a path the object files hold: in a profile of cargo 1.99
+    /// (`.fingerprint/`) and of cargo 1.100 (`build/`).
     #[test]
     fn infers_a_gone_workspace_from_its_objects() {
+        for units in [layout::FINGERPRINTS, layout::UNITS] {
+            infers_a_gone_workspace(units);
+        }
+    }
+
+    fn infers_a_gone_workspace(units: &str) {
         let dir = tempfile::tempdir().expect("dir");
         let ws = dir.path().join("gone");
         // One of the spellings cargo may have hashed.
@@ -303,7 +296,7 @@ mod tests {
             .join("ws-1")
             .join("s-1");
         std::fs::create_dir_all(&session).expect("dir");
-        std::fs::create_dir_all(build.join("debug").join(".fingerprint")).expect("dir");
+        std::fs::create_dir_all(build.join("debug").join(units)).expect("dir");
         let mut object = b"\x00\x00".to_vec();
         object.extend_from_slice(ws.display().to_string().as_bytes());
         object.push(0);

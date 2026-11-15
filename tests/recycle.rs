@@ -956,9 +956,9 @@ impl CraftedUnit {
 /// dep-info has an `env-dep` value under the donor's workspace or the
 /// donor's old path, read as rustc escapes it (`\` doubled) and as the
 /// platform compares paths, whether the unit's dep-info is in `deps/`,
-/// `examples/`, a build script's directory or a target triple's profile,
-/// and whether its file names have a hash or not (on Windows MSVC, a path
-/// package's executables). Units that read only other paths, a path that
+/// `examples/`, a build script's directory, a target triple's profile or
+/// the unit's own directory (cargo 1.100), and whether its file names have
+/// a hash or not (on Windows MSVC, a path package's executables). Units that read only other paths, a path that
 /// merely starts with the same letters, or a variable without a value,
 /// keep theirs. The event counts what it deleted.
 #[test]
@@ -1100,6 +1100,57 @@ fn the_path_scan_invalidates_exactly_the_units_that_compiled_in_old_paths() {
         invalidated: true,
     };
     in_triple.write(&dir.join("x86_64-unknown-test").join("debug"));
+    // From cargo 1.100 a unit has a directory of its own, with its dep-info
+    // in `out/` and its fingerprint beside it: a library, a build script
+    // (no hash in its file names), a unit that read only another path, and
+    // a second unit of the first one's package.
+    let own = [
+        (
+            "pkg-k",
+            "dddddddddddddddd",
+            "pkg_k-dddddddddddddddd.d",
+            in_donor("pkg-k"),
+            true,
+        ),
+        (
+            "pkg-l",
+            "eeeeeeeeeeeeeeee",
+            "build_script_build.d",
+            in_donor("pkg-l"),
+            true,
+        ),
+        (
+            "pkg-m",
+            "ffffffffffffffff",
+            "pkg_m-ffffffffffffffff.d",
+            format!(
+                "CARGO_MANIFEST_DIR={}",
+                vendor.join("pkg-m").to_string_lossy()
+            ),
+            false,
+        ),
+        (
+            "pkg-k",
+            "0000000000000001",
+            "pkg_k-0000000000000001.d",
+            format!(
+                "CARGO_MANIFEST_DIR={}",
+                vendor.join("pkg-k").to_string_lossy()
+            ),
+            false,
+        ),
+    ];
+    let unit_of =
+        |profile: &Path, package: &str, hash: &str| profile.join("build").join(package).join(hash);
+    for (package, hash, name, env, _) in &own {
+        let unit = unit_of(&debug, package, hash);
+        let (name_value, value) = env.split_once('=').expect("a value");
+        let line = format!("{name_value}={}", escaped(value));
+        std::fs::create_dir_all(unit.join("out")).expect("create a unit's out/");
+        std::fs::write(unit.join("out").join(name), dep_info(&[line])).expect("write the dep-info");
+        std::fs::create_dir_all(unit.join("fingerprint")).expect("create a unit's fingerprint/");
+        std::fs::write(unit.join("fingerprint").join("invoked.timestamp"), "").expect("fill it");
+    }
     set_mtimes(&dir, long_ago());
 
     let output = repo.recycle_in(&b);
@@ -1120,7 +1171,21 @@ fn the_path_scan_invalidates_exactly_the_units_that_compiled_in_old_paths() {
         &b_dir.join("x86_64-unknown-test").join("debug"),
         &in_triple
     ));
-    let invalidated = 1 + units.iter().filter(|unit| unit.invalidated).count();
+    for (package, hash, _, _, invalidated) in &own {
+        let unit = unit_of(&b_dir.join("debug"), package, hash);
+        assert_eq!(
+            unit.join("fingerprint").is_dir(),
+            !invalidated,
+            "{package}/{hash}"
+        );
+        assert!(
+            unit.join("out").is_dir(),
+            "{package}/{hash}: what rustc wrote stays"
+        );
+    }
+    let invalidated = 1
+        + units.iter().filter(|unit| unit.invalidated).count()
+        + own.iter().filter(|unit| unit.4).count();
     let recycled = repo.recycled();
     assert_eq!(recycled.len(), 1, "{recycled:?}");
     assert_eq!(recycled[0]["invalidated"], invalidated, "{recycled:?}");
@@ -2264,7 +2329,8 @@ fn mtime_of(path: &Path) -> String {
 /// for `leaf/src/lib.rs`.
 fn times_in(dir: &Path) -> String {
     fn walk(dir: &Path, top: bool, newest: &mut (u128, String)) {
-        let profile = dir.join(".fingerprint").is_dir();
+        // A profile directory, in either layout, holds cargo's lock.
+        let profile = dir.join(".cargo-build-lock").is_file();
         for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
             let name = entry.file_name();
             let Ok(kind) = entry.file_type() else {
@@ -2289,20 +2355,21 @@ fn times_in(dir: &Path) -> String {
     let mut newest = (0, String::new());
     walk(dir, true, &mut newest);
     let mut text = format!("newest {} {}\n", newest.0, newest.1);
-    let fingerprints = dir.join("debug").join(".fingerprint");
-    for unit in std::fs::read_dir(&fingerprints)
-        .into_iter()
-        .flatten()
-        .flatten()
-    {
-        if !unit.file_name().to_string_lossy().starts_with("leaf-") {
+    for unit in support::fingerprint_dirs(&dir.join("debug")) {
+        // `.fingerprint/leaf-<hash>/`, or `build/leaf/<hash>/fingerprint/`.
+        let own = unit.file_name().is_some_and(|name| name == "fingerprint");
+        let package = if own {
+            unit.parent()
+                .and_then(Path::parent)
+                .and_then(Path::file_name)
+        } else {
+            unit.file_name()
+        };
+        let package = package.unwrap_or_default().to_string_lossy();
+        if !(own && package == "leaf" || !own && package.starts_with("leaf-")) {
             continue;
         }
-        for file in std::fs::read_dir(unit.path())
-            .into_iter()
-            .flatten()
-            .flatten()
-        {
+        for file in std::fs::read_dir(&unit).into_iter().flatten().flatten() {
             text.push_str(&format!(
                 "  {} {}\n",
                 file.path().display(),
