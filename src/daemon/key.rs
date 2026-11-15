@@ -202,8 +202,7 @@ fn raw_tree(
     staged(&git, root, scratch, |index| {
         let tree = git(&["write-tree"], Some(index))?;
         let listing = git(&["ls-files", "--stage", "--full-name", "-z"], Some(index))?;
-        let mut fields = Fields::default();
-        fields.push(b"tree", &trim(tree));
+        let mut entries = Vec::new();
         for entry in listing
             .split(|byte| *byte == 0)
             .filter(|entry| !entry.is_empty())
@@ -212,21 +211,36 @@ fn raw_tree(
                 .iter()
                 .position(|byte| *byte == b'\t')
                 .ok_or("invalid Git index entry")?;
-            let info = &entry[..tab];
             let path = &entry[tab + 1..];
-            let file = root.join(git_path(path)?);
+            entries.push((&entry[..tab], path, root.join(git_path(path)?)));
+        }
+        // The regular files, read together: in a worktree just made, each
+        // first read waits for an antivirus (`source::digests`).
+        let regular = |info: &[u8]| !info.starts_with(b"160000 ") && !info.starts_with(b"120000 ");
+        let files: Vec<PathBuf> = entries
+            .iter()
+            .filter(|(info, _, _)| regular(info))
+            .map(|(_, _, file)| file.clone())
+            .collect();
+        let mut digests = source::digests(&files).into_iter();
+        let mut fields = Fields::default();
+        fields.push(b"tree", &trim(tree));
+        for (info, path, file) in &entries {
+            let unreadable = |error: io::Error| format!("cannot read {}: {error}", file.display());
             fields.push(b"path", path);
             let identity = if info.starts_with(b"160000 ") {
-                raw_tree(request, &file, scratch, depth + 1)?
+                raw_tree(request, file, scratch, depth + 1)?
             } else if info.starts_with(b"120000 ") {
-                std::fs::read_link(&file)
-                    .map_err(|error| format!("cannot read {}: {error}", file.display()))?
+                std::fs::read_link(file)
+                    .map_err(unreadable)?
                     .as_os_str()
                     .as_encoded_bytes()
                     .to_vec()
             } else {
-                source::digest(&file)
-                    .map_err(|error| format!("cannot read {}: {error}", file.display()))?
+                digests
+                    .next()
+                    .ok_or("a source file was not read")?
+                    .map_err(unreadable)?
                     .into_bytes()
             };
             fields.push(b"content", &identity);

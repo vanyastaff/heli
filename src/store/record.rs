@@ -467,7 +467,7 @@ fn staged_files(probe: &Probe, worktree: &Path, scratch: &Path) -> Result<Vec<St
     let listing = key::staged(&git, worktree, scratch, |index| {
         git(&["ls-files", "--stage", "-z"], Some(index))
     })?;
-    listing
+    let files: Vec<(&str, &str)> = listing
         .split(|&byte| byte == 0)
         .filter_map(|entry| {
             // `<mode> <blob> <stage>\t<path>`
@@ -478,12 +478,18 @@ fn staged_files(probe: &Probe, worktree: &Path, scratch: &Path) -> Result<Vec<St
             let regular = mode == "100644" || mode == "100755";
             (regular && stage == "0").then_some((path, blob))
         })
-        .map(|(path, blob)| {
-            let content = source::digest(&worktree.join(path))
-                .map_err(|error| format!("cannot read source {path}: {error}"))?;
+        .collect();
+    // Read together: in a worktree just made, each first read waits for an
+    // antivirus (`source::digests`).
+    let paths: Vec<PathBuf> = files.iter().map(|(path, _)| worktree.join(path)).collect();
+    files
+        .iter()
+        .zip(source::digests(&paths))
+        .map(|((path, blob), content)| {
+            let content = content.map_err(|error| format!("cannot read source {path}: {error}"))?;
             Ok(Staged {
-                path: path.to_owned(),
-                blob: blob.to_owned(),
+                path: (*path).to_owned(),
+                blob: (*blob).to_owned(),
                 content,
             })
         })
