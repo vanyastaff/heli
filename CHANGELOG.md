@@ -1,5 +1,25 @@
 # Changelog
 
+## 0.0.7
+
+After a manual upgrade, run `cargo heli restart`; `cargo heli self-upgrade`
+replaces the daemon itself. The command-slot guardian and crash-accounting
+fixes require the new daemon.
+
+### Fixed
+
+- **Explicit exec commands now hold a command slot.** A program that does not
+  understand Cargo's jobserver (`pnpm`, `tsc`, a language linter or test
+  runner) no longer appears as `0 slots` and runs outside the pool's
+  accounting. `cargo heli exec` waits up to 5 s for one slot, then still runs
+  without it to preserve independent progress; nested execs ask for no second
+  slot. Visible waits are explained on stderr and recorded as `command-slot`
+  events, an idea adopted from heavy's per-command semaphore without its
+  unbounded head-of-line queue. Its runtime guardian also keeps the host pool
+  alive across a daemon crash, so a replacement daemon cannot recreate or top
+  up the surviving command's slot as free; quiescence now waits for every
+  pool holder, not only recognized compiler processes.
+
 ## 0.0.6
 
 After upgrading, run `cargo heli self-upgrade` from now on; this once,

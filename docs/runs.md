@@ -16,6 +16,18 @@ else, for example a project's own task runner.
 | mutate | fmt, fix, clippy --fix | no | no | no | exclusive |
 | exec | anything else | yes | no | opt-in | shared |
 
+An explicit `cargo heli exec` also holds one **command slot** for the whole
+process, whether or not the program understands the jobserver protocol. This
+accounts for arbitrary heavy commands such as `pnpm exec tsc` and
+`golangci-lint`, not only their Cargo children. A nested explicit exec asks
+for no second slot: its ancestor already accounts for independent progress.
+If no slot becomes free within 5 s, the command still runs, without one, and
+says so; a visible wait and its outcome are also recorded as a `command-slot`
+event. While a slot is held, the runtime guardian also keeps the host pool
+open until the actual command exits. A daemon crash therefore cannot make a
+replacement daemon recreate the pool or top up the surviving command's slot
+as free. Direct fallback without a daemon remains unscheduled, as for any run.
+
 How a command line is read:
 
 - The subcommand comes after a `+toolchain`, if there is one. Cargo's
@@ -388,15 +400,17 @@ the rule "one writing agent per worktree" stays.
 
 These are the only waits; nothing else makes a heli run wait for another run.
 
-1. **Test slots:** up to 5 s before the test phase, after which it proceeds
+1. **Command slots:** an explicit exec waits up to 5 s for its one slot,
+   after which it proceeds without one. A nested exec does not wait for one.
+2. **Test slots:** up to 5 s before the test phase, after which it proceeds
    with one thread.
-2. **The worktree lock:** a mutate run waits for heli runs using the same
+3. **The worktree lock:** a mutate run waits for heli runs using the same
    worktree, and they wait for it, in the order they came. Keyed verification
    runs of different source states in that worktree also wait in admission
    order, then rekey before starting; this prevents replacing live binaries.
-3. **Cargo's own build-directory lock:** two runs building the same worktree
+4. **Cargo's own build-directory lock:** two runs building the same worktree
    at once are serialized by cargo. The waiting cargo holds no pool slot.
-4. **Recycling:** the first run from a directory, while a store holds an
+5. **Recycling:** the first run from a directory, while a store holds an
    orphan of its own repository (the one git names for the directory),
    waits until its worktree's build directory has been recycled or will
    not be ([recycling](build-store.md#recycling)): for its `cargo metadata`, and with a donor for staging the
@@ -405,10 +419,10 @@ These are the only waits; nothing else makes a heli run wait for another run.
    never wait for it, and an orphan of another repository keeps no run
    waiting. While a store holds any orphan, the first run asks git for its
    repository before it starts.
-5. **The source-state record:** as a run ends, its clients hear the end
+6. **The source-state record:** as a run ends, its clients hear the end
    once the record of its build directory is written ([recycling](build-store.md#recycling)), at most 10 s
    later. This waits for no other run.
-6. **Cargo resolution and verification preparation:** Cargo serializes
+7. **Cargo resolution and verification preparation:** Cargo serializes
    dependency resolution on its package-cache lock, including offline runs.
    The full metadata and source inventory of keyed verification modes add
    preparation before compilation; they are not bounded by the scheduler's

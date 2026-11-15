@@ -3,6 +3,7 @@
 Host scheduling for Cargo on machines shared by multiple agents. Each agent
 works in its own Git worktree; heli shares compiler capacity while keeping
 worktrees' mutable dependency caches separate when isolation is selected.
+The current crates.io release is **0.0.7**.
 
 Install a prebuilt binary with
 [cargo-binstall](https://github.com/cargo-bins/cargo-binstall), or build it
@@ -66,9 +67,11 @@ cargo heli changed --affected
 
 Use `cargo heli status` to see active work and `cargo heli log <run-id>` for
 recorded output. Wrap project task runners with
-`cargo heli exec -- <command> [args...]`; a runner's own host-wide lock still
-needs integration. Sharing a single `CARGO_TARGET_DIR` across worktrees still
-causes Cargo's artifact lock to serialize them.
+`cargo heli exec -- <command> [args...]`: an explicit exec holds one command
+slot even when the program does not understand Cargo's jobserver. If no slot
+frees within 5 s, it still runs without one and says so. A runner's own
+host-wide lock still needs integration. Sharing a single `CARGO_TARGET_DIR`
+across worktrees still causes Cargo's artifact lock to serialize them.
 
 Isolation does not promise a general speedup over correctly isolated native
 Cargo. It automates the separate mutable homes that avoid a reproduced

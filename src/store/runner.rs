@@ -86,12 +86,25 @@ pub fn main(
         Ok(guards) => guards,
         Err(error) => fail(error),
     };
+    // A surviving explicit exec keeps its missing command token accounted:
+    // the replacement daemon adopts this pool and cannot top it up while this
+    // attachment lives. The broker still returns the token on a normal exit.
+    let command_pool = (!direct)
+        .then(|| std::env::var_os(crate::daemon::execute::COMMAND_POOL_VAR))
+        .flatten();
+    let _command_pool = command_pool
+        .as_deref()
+        .map(crate::pool::Attachment::attach)
+        .transpose()
+        .unwrap_or_else(|error| fail(error));
     let Some((program, args)) = argv.split_first() else {
         let error = io::Error::new(io::ErrorKind::InvalidInput, "no guarded command");
         fail(error);
     };
     let mut command = Command::new(program);
-    command.args(args);
+    command
+        .args(args)
+        .env_remove(crate::daemon::execute::COMMAND_POOL_VAR);
     if direct {
         command
             .stdin(Stdio::inherit())

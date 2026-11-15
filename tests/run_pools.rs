@@ -236,15 +236,15 @@ fn balanced_runs_keep_their_slots() {
 /// a take-back that moves nothing, and counts as one. With N = 4: a run
 /// whose three workers keep three slots busy, and a run whose one worker
 /// takes a slot for a moment now and then. Every slot taken back from the
-/// first was lent to the second.
+/// first went to the second's command slot or one of its workers.
 #[test]
 fn a_slot_taken_back_goes_to_the_run_that_waits() {
     let fixture = Fixture::new("basic");
     fixture.configure("[pool]\nslots = 4\n");
     let jobs = fixture.binary("jobs");
     let busy = Jobs::start(&fixture, &jobs, "busy", 3, 50);
-    let status = fixture.wait_for_status("the first run to use three slots", |status| {
-        runs(status).len() == 1 && runs(status)[0]["slots"] == 3
+    let status = fixture.wait_for_status("the first run to use every slot", |status| {
+        runs(status).len() == 1 && runs(status)[0]["slots"] == 4
     });
     let a = runs(&status)[0]["id"].as_str().expect("an id").to_owned();
     let now_and_then = Jobs::start_with_gap(&fixture, &jobs, "now-and-then", 1, 5, 100);
@@ -258,17 +258,18 @@ fn a_slot_taken_back_goes_to_the_run_that_waits() {
     busy.stop();
     now_and_then.stop();
     let (busy, now_and_then) = (loans(&fixture, &a), loans(&fixture, &b));
+    let second_allocations = now_and_then["loans"].as_u64().map(|loans| loans + 1);
     assert!(
-        busy["taken_back"].as_u64() <= now_and_then["loans"].as_u64(),
-        "taken back from the first: {busy}; lent to the second: {now_and_then}"
+        busy["taken_back"].as_u64() <= second_allocations,
+        "taken back from the first: {busy}; allocated to the second: {now_and_then} plus its command slot"
     );
 }
 
-/// A run whose processes stop asking for slots keeps one free in its pool,
-/// for the next one that asks, and gives the others back: with N = 4, all
-/// but one are free again while the run goes on.
+/// An idle explicit exec keeps its command slot. Its jobserver-aware workers
+/// also keep one token free in the run pool for the next worker, and return
+/// the others: with N = 4, two are free in the host pool while the run goes on.
 #[test]
-fn an_idle_run_keeps_one_free_slot() {
+fn an_idle_exec_keeps_its_command_slot_and_one_free_token() {
     let fixture = Fixture::new("basic");
     fixture.configure("[pool]\nslots = 4\n");
     let jobs = fixture.binary("jobs");
@@ -277,36 +278,38 @@ fn an_idle_run_keeps_one_free_slot() {
         runs(status).len() == 1 && runs(status)[0]["slots"] == 4
     });
     quiet.idle();
-    let status = fixture.wait_for_status("the run to use no slot", |status| {
-        runs(status).len() == 1 && runs(status)[0]["slots"] == 0
+    let status = fixture.wait_for_status("only the exec's command slot in use", |status| {
+        runs(status).len() == 1 && runs(status)[0]["slots"] == 1
     });
-    let status = if status["pool"]["free"] == 3 {
+    let status = if status["pool"]["free"] == 2 {
         status
     } else {
-        fixture.wait_for_status("three free slots", |status| status["pool"]["free"] == 3)
+        fixture.wait_for_status("two free host slots", |status| status["pool"]["free"] == 2)
     };
     assert_eq!(runs(&status).len(), 1, "the run goes on: {status}");
     std::thread::sleep(Duration::from_millis(200));
-    assert_eq!(fixture.status()["pool"]["free"], 3, "and keeps one");
+    assert_eq!(
+        fixture.status()["pool"]["free"],
+        2,
+        "and keeps one run-pool token"
+    );
     quiet.stop();
 }
 
-/// A run that keeps a free slot it does not use gives it to a run that
-/// waits with fewer slots in use: with N = 2, a run holding one slot (and
-/// keeping the other free) and a second run asking for two end with one
-/// each.
+/// A worker returning its token lets a second explicit exec acquire its
+/// command slot: with N = 2, the runs end with one slot each.
 #[test]
-fn a_spare_slot_goes_to_a_run_that_waits() {
+fn a_returned_worker_slot_starts_a_waiting_exec() {
     let fixture = Fixture::new("basic");
     fixture.configure("[pool]\nslots = 2\n");
     let jobs = fixture.binary("jobs");
-    let holder = Jobs::start(&fixture, &jobs, "holder", 1, 600_000);
-    let status = fixture.wait_for_status("the first run to hold a slot and keep one", |status| {
-        runs(status).len() == 1 && runs(status)[0]["slots"] == 1 && status["pool"]["free"] == 0
+    let holder = Jobs::start(&fixture, &jobs, "holder", 1, 500);
+    let status = fixture.wait_for_status("the first run's command and worker slots", |status| {
+        runs(status).len() == 1 && runs(status)[0]["slots"] == 2 && status["pool"]["free"] == 0
     });
     let a = runs(&status)[0]["id"].as_str().expect("an id").to_owned();
     let asker = Jobs::start(&fixture, &jobs, "asker", 2, 50);
-    let status = fixture.wait_for_status("the second run to get the spare slot", |status| {
+    let status = fixture.wait_for_status("the second run's command slot", |status| {
         runs(status).len() == 2 && runs(status).iter().all(|run| run["slots"] == 1)
     });
     assert_eq!(slots(&status, &a), 1, "{status}");
@@ -314,25 +317,25 @@ fn a_spare_slot_goes_to_a_run_that_waits() {
     asker.stop();
 }
 
-/// The host pool's drain counts the broker's loans: with N = 4 and a run
-/// holding 2 slots and keeping a third free, a slot given to the host pool
-/// beyond its target (N less the 3 lent) is a surplus, and is drained.
+/// The host pool's drain counts the broker's loans: with N = 4 and an exec
+/// holding its command slot and two worker slots, a fourth token given to
+/// the host pool beyond its target (N less the 3 lent) is a surplus.
 #[test]
 fn a_surplus_beside_loans_is_drained() {
     let fixture = Fixture::new("basic");
     fixture.configure("[pool]\nslots = 4\n");
     let jobs = fixture.binary("jobs");
     let holding = Jobs::start(&fixture, &jobs, "holding", 2, 600_000);
-    fixture.wait_for_status("2 slots held and 1 kept", |status| {
-        runs(status).len() == 1 && runs(status)[0]["slots"] == 2 && status["pool"]["free"] == 1
+    fixture.wait_for_status("the command slot and two worker slots", |status| {
+        runs(status).len() == 1 && runs(status)[0]["slots"] == 3 && status["pool"]["free"] == 0
     });
     support::jobserver::Client::open(&fixture.pool()).give(1);
     let status = fixture.wait_for_status("the surplus drained", |status| {
-        !fixture.events_named("drain").is_empty() && status["pool"]["free"] == 1
+        !fixture.events_named("drain").is_empty() && status["pool"]["free"] == 0
     });
-    assert_eq!(runs(&status)[0]["slots"], 2, "{status}");
+    assert_eq!(runs(&status)[0]["slots"], 3, "{status}");
     let drains = fixture.events_named("drain");
-    assert_eq!(drains[0]["target"], 1, "{drains:?}");
+    assert_eq!(drains[0]["target"], 0, "{drains:?}");
     holding.stop();
 }
 

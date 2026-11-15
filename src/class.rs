@@ -9,6 +9,9 @@
 //! | mutate  | fmt, fix, clippy --fix      | no       | no         | no           | exclusive     |
 //! | exec    | anything else               | yes      | no         | opt-in       | shared        |
 //!
+//! An explicit `cargo heli exec` also holds one command slot for its process;
+//! an arbitrary program need not understand the jobserver protocol.
+//!
 //! This module is the one place that reads a command line into a class
 //! ([`Class::of_cargo`]); what each column means for a run lives with the
 //! mechanism that applies it (the worktree lock: `crate::daemon::registry`).

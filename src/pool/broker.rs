@@ -33,9 +33,12 @@
 //!   as it gets one; else it goes back to the run's pool (see
 //!   [`Broker::take_back`]). Nothing running is interrupted.
 //! - **Exact accounting.** A run uses the slots lent to it less those free
-//!   in its pool, plus its test slots. When it ends, everything lent to it
-//!   goes back to the host pool, whatever its processes still held
+//!   in its pool, plus its command or test slots. When it ends, everything
+//!   lent to it goes back to the host pool, whatever its processes still held
 //!   ([`Broker::close`]).
+//! - **Command slots.** An explicit exec asks for one slot for its whole
+//!   process ([`Broker::take_command_slot`]), since an arbitrary program
+//!   cannot take a jobserver token itself. The daemon holds it until close.
 //! - **Test slots.** Before its test phase, a test run asks for K slots
 //!   ([`Broker::take_test_slots`]) and waits for them at most a few
 //!   seconds. Free slots in its own pool count first; it then waits like
@@ -341,6 +344,14 @@ impl Broker {
                 .unwrap_or_else(PoisonError::into_inner)
                 .0;
         }
+    }
+
+    /// Takes the one command slot of an explicit exec, waiting at most
+    /// `within`. The daemon holds it until [`Broker::close`], because an
+    /// arbitrary program cannot take a jobserver token for itself. A nested
+    /// exec does not ask for one: its ancestor already accounts for progress.
+    pub fn take_command_slot(self: &Arc<Self>, id: RunId, within: Duration) -> bool {
+        self.take_test_slots(id, 1, within) == 1
     }
 
     /// Gives run `id`'s test slots back to the host pool.

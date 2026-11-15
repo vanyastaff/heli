@@ -96,6 +96,32 @@ impl Jobserver {
         Ok((jobserver, opened))
     }
 
+    /// Opens an existing semaphore without becoming the pool's owner and,
+    /// importantly, without creating a replacement if its daemon disappeared.
+    pub fn attach(name: &OsStr) -> io::Result<Self> {
+        use windows_sys::Win32::System::Threading::{OpenSemaphoreW, SYNCHRONIZATION_SYNCHRONIZE};
+
+        // SEMAPHORE_QUERY_STATE (winnt.h), which windows-sys does not export.
+        const QUERY_STATE: u32 = 0x0001;
+        let name = auth(name)?;
+        let wide: Vec<u16> = name.encode_utf16().chain([0]).collect();
+        // SAFETY: `wide` is NUL-terminated; the handle is owned below. Query
+        // access reads the maximum, and no ownership or slot state changes.
+        let handle =
+            unsafe { OpenSemaphoreW(SYNCHRONIZATION_SYNCHRONIZE | QUERY_STATE, 0, wide.as_ptr()) };
+        if handle.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: a fresh semaphore handle, owned from here on.
+        let semaphore = unsafe { OwnedHandle::from_raw_handle(handle) };
+        let maximum = query(&semaphore)?.maximum_count;
+        Ok(Self {
+            semaphore,
+            name,
+            slots: u32::try_from(maximum).unwrap_or(0),
+        })
+    }
+
     /// A semaphore has no owner to release: a new daemon adopts it.
     pub fn disown(&self) -> io::Result<()> {
         Ok(())

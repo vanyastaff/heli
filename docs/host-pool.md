@@ -58,6 +58,10 @@ restart never doubles it.
   which fails with `ENXIO` when nobody has it open for reading; every
   jobserver client opens it for reading and writing. A held FIFO is adopted as
   it is. One that nobody held is empty, and the daemon writes N bytes into it.
+- The guardian of an explicit exec with an acquired command slot attaches to
+  the host pool before spawning the actual command, and keeps it open until
+  that command exits. If the daemon dies, the next one therefore adopts the
+  pool with the command's token still missing instead of creating a full one.
 - Slots held by a process that died are not recovered here; that is the
   top-up's job (below).
 
@@ -157,10 +161,12 @@ for their weight, `in_use / w`.
   codegen and build scripts' own jobs end; clients that take a token per job,
   as make and cc-rs do, give them back at every job.
 - **Exact accounting.** A run uses `lent − free(run pool)` slots, plus its
-  test slots ([runs](runs.md)). When a run ends, or is cancelled or killed, everything lent
-  to it goes back to the host pool at once, whatever its processes held.
-  Leaks are impossible for heli runs; slots lent by a daemon that died come
-  back through the top-up.
+  command or test slots ([runs](runs.md)). An explicit exec's command slot
+  lets the broker account for a program that never takes a jobserver token of
+  its own; it is held until the run closes. When a run ends, or is cancelled
+  or killed, everything lent to it goes back to the host pool at once,
+  whatever its processes held. Leaks are impossible for heli runs; slots lent
+  by a daemon that died come back through the top-up.
 - **Latency.** For every slot it lends, the broker records how long the run
   may have waited for it: from when its pool was last seen with a free slot
   (an upper bound). The `loans` event gives each run's median and longest
@@ -274,46 +280,35 @@ nextest's `-E`), short `-p` lists, and `--priority background` for sweeps.
     set the watermarks, in megabytes (2^20 bytes); the high one must be above
     the low one. `status` shows the last sample, the watermarks and the
     slots withheld ([observability](observability.md)).
-- **Bounded top-up.** Only bare cargo can leak a slot: a process killed while
-  holding one, and semaphores and FIFOs have no owner. The host pool's target
-  of free slots is `N − withheld − Σ lent`, where Σ lent counts the test
-  slots held for runs ([runs](runs.md)) too.
+- **Bounded top-up.** A process can lose a slot by dying without returning
+  it: semaphores and FIFOs have no token owner. The host pool's target of
+  free slots is `N − withheld − Σ lent`, where Σ lent counts the command and
+  test slots held for runs ([runs](runs.md)) too.
   - The daemon raises the free count to the target only at quiescence,
-    observed at its samples for 2 s: no heli run active, and either no
-    process but the daemon holds the pool open, or no rustc, rustdoc,
-    clippy-driver, build script or cargo is alive. A pool nobody else holds
-    can have no slot that will come back, whatever compiles elsewhere on the
-    machine (other users' pools, other agents' builds without heli); the
-    process scan alone would wait for every compiler in the session. A
-    cargo counts because it takes a slot before it starts the job the slot
-    is for: between the two it holds a slot while no compiler runs, and a
-    top-up then would make the pool exceed N once it gives the slot back
-    (#26). The price: while some process holds the pool, any live cargo
-    (`cargo watch`, a `cargo run` of a server) delays the top-up.
+    observed at its samples for 2 s: no heli run active and no process but
+    the daemon holds the pool open. Any live holder may still return a slot;
+    guessing only cargo and compiler names missed arbitrary jobserver clients
+    and surviving execs. A pool nobody else holds can have no slot that will
+    come back, whatever runs elsewhere on the machine. The price: any idle
+    holder, not just a live cargo, delays recovery until it closes the pool.
   - The top-up counts the free slots first, and only then confirms the
-    quiescence once more, before it gives any: a cargo that takes a slot
-    after the count is alive at the confirmation, and the top-up waits for
-    it; one that takes a slot later takes one the count had as free, which
-    the top-up does not replace. Looked at the other way round, a cargo
-    that started between the look and the count would have taken slots the
-    top-up then replaced (a stress test of killed cargos on a macOS runner
-    held 6 slots of 3 at once).
+    quiescence once more, before it gives any: a process that takes a slot
+    after the count also holds the pool at the confirmation, so the top-up
+    waits for it; one that takes a slot later takes one the count had as
+    free, which the top-up does not replace. Looked at the other way round,
+    a cargo that started between the look and the count would have taken
+    slots the top-up then replaced (a stress test of killed cargos on a
+    macOS runner held 6 slots of 3 at once).
     - Who holds the pool: on Windows, the semaphore's handle count
       (`NtQueryObject`) above the daemon's one; on Linux, a descriptor of
       the FIFO under `/proc/<pid>/fd` of the user's processes; on macOS, the
       same through `proc_pidinfo`.
-    - The process scan: on Windows `WTSEnumerateProcessesW`, the processes
-      of the logon session (where the semaphore lives); on Linux
-      `/proc/<pid>/comm` of the user's processes, cut to 15 bytes
-      (`build-script-bu`); on macOS the file name of `proc_pidpath`.
     - Windows: `NtQuerySemaphore` for the count, then `ReleaseSemaphore`.
       Unix: `FIONREAD` on the FIFO, then writes.
   - The pool never grows beyond the target. The daemon drains, at any time,
     every free slot above the target. A FIFO has no maximum, and a
     semaphore's maximum count N bounds it only while nothing is withheld or
-    lent. A token that a cargo still held during a top-up (between taking it
-    and starting the job, or held by a jobserver client the process scan
-    does not see) then comes back as surplus and is removed.
+    lent. A token that nevertheless comes back late as a surplus is removed.
   - The broker counts a loan as it takes the slot from the host pool, and
     stops counting it as it gives the slot back, each as one step under the
     host pool's lock; the top-up and the drain read Σ lent under that lock

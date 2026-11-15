@@ -106,8 +106,8 @@ over instead, from its main thread:
    the state directory's lock, so the next client starts a new daemon at
    once, which adopts the pool;
 2. it stops governing the pool (it returns the slots it withheld; top-up
-   and drain are the new daemon's, whose quiescence check already waits for
-   the old runs' compilers through the process scan) and keeping the
+   and drain are the new daemon's, whose quiescence check waits while the old
+   daemon or any command guardian still holds the pool open) and keeping the
    store, which the new daemon's accountant does;
 3. it serves its runs to their end, lending them slots from the host pool
    as before, and exits once their clients have heard how they ended.

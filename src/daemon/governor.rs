@@ -32,7 +32,7 @@ use serde_json::{Value, json};
 
 use crate::config::{Config, MemoryConfig, Seam};
 use crate::pool::{Adjustment, Pool};
-use crate::{config, memory, processes, status};
+use crate::{config, memory, status};
 
 use super::Log;
 use super::events::Events;
@@ -214,13 +214,12 @@ impl Governor {
     }
 }
 
-/// Whether the pool is quiet now: no heli run is in flight, and either no
-/// other process holds the pool open, or none compiles (no compiler, build
-/// script or cargo runs, `crate::processes`). A slot missing from a quiet
-/// pool can only be one a process took with it when it died.
+/// Whether the pool is quiet now: no heli run is in flight and no other
+/// process holds the pool open. Any live holder, not only a recognized cargo
+/// or compiler, may still return a slot; a command guardian also holds the
+/// pool for an arbitrary exec whose daemon died.
 fn quiet(pool: &Pool, registry: &Registry) -> bool {
-    // Cheapest first; a scan that fails counts as compiling.
-    !registry.busy() && (!pool.held_by_others() || !processes::compiling().unwrap_or(true))
+    !registry.busy() && !pool.held_by_others()
 }
 
 /// An adjustment of the pool, as the event log has it.

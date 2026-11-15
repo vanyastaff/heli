@@ -53,6 +53,10 @@ pub const MAKEFLAGS_VAR: &str = "CARGO_MAKEFLAGS";
 /// heli.
 pub const RUN_VAR: &str = "HELI_RUN";
 
+/// The host pool a command guardian keeps open while its exec survives the
+/// daemon. It is internal to the guardian and removed from the actual child.
+pub const COMMAND_POOL_VAR: &str = "HELI_COMMAND_POOL";
+
 /// Starts run `id`'s process with the command line `argv` (the request's,
 /// or one a phase of the run derives from it), drawing from the jobserver
 /// `makeflags` names, as the first of a process tree of its own
@@ -63,6 +67,7 @@ pub fn spawn(
     id: RunId,
     makeflags: &OsStr,
     roots: &[PathBuf],
+    command_pool: Option<&OsStr>,
 ) -> io::Result<(Child, Tree)> {
     let cwd = request.cwd();
     keep_sccache_server(request, &cwd);
@@ -95,6 +100,11 @@ pub fn spawn(
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    if let Some(pool) = command_pool {
+        command.env(COMMAND_POOL_VAR, pool);
+    } else {
+        command.env_remove(COMMAND_POOL_VAR);
+    }
     let (mut child, tree) = tree::spawn(&mut command)?;
     if guarded {
         let handshake = crate::protocol::read_message::<crate::store::runner::Handshake>(

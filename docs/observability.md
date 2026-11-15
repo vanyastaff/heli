@@ -103,6 +103,8 @@ drains and evictions, and `cargo heli gc --dry-run`.
   `low_watermark`;
 - `return`: `slots`, `available`, `commit_available` and `high_watermark`;
 - `top-up` and `drain`: `slots`, `free` (after it) and `target`;
+- `command-slot`, when an explicit exec waited at least 100 ms for its one
+  command slot, or ran without one after 5 s: `run`, `acquired` and `wait_ms`;
 - `loans`, when a run ends: `run`, `loans` (slots lent to its run pool),
   `taken_back` (slots the broker took back while it had work pending),
   `most` (the most slots it was seen using), `wait_median_ms` and

@@ -108,6 +108,14 @@ const CANCEL_WAIT: Duration = Duration::from_secs(10);
 /// run can wait").
 const TEST_SLOT_WAIT: Duration = Duration::from_secs(5);
 
+/// The longest an explicit exec waits for its one command slot. Unlike a
+/// jobserver-aware program, an arbitrary command cannot take a token itself,
+/// so the daemon holds one for it. It still runs after this wait (G1).
+const EXEC_SLOT_WAIT: Duration = Duration::from_secs(5);
+
+/// Do not print an exec's slot acquisition for a sub-notice wait.
+const EXEC_WAIT_NOTICE: Duration = Duration::from_millis(100);
+
 /// Runs the daemon until it is killed or retires.
 pub fn main() -> ! {
     let locations = match Locations::resolve() {
@@ -845,11 +853,38 @@ impl Daemon {
             let recorded = record.output(Channel::Stderr, header.as_bytes());
             live.append(Channel::Stderr, header.into_bytes(), recorded);
         }
+        // An arbitrary command does not speak the jobserver protocol. Hold
+        // one token for it explicitly, as heavy does with a file lock, but
+        // preserve G1: after a bounded wait it runs without one. A nested
+        // exec shares its ancestor's accounted progress and must not wait
+        // for a second token from the same saturated pool.
+        let mut command_slot = false;
+        if request.profile.as_deref() == Some("exec") && !nested(request) {
+            let waiting = Instant::now();
+            let acquired = self.broker.take_command_slot(id, EXEC_SLOT_WAIT);
+            command_slot = acquired;
+            let waited = waiting.elapsed();
+            if waited >= EXEC_WAIT_NOTICE || !acquired {
+                self.events.record(
+                    "command-slot",
+                    serde_json::json!({
+                        "run": id.to_string(),
+                        "acquired": acquired,
+                        "wait_ms": waited.as_millis(),
+                    }),
+                );
+            }
+            if let Some(header) = exec_slot_header(id, acquired, waited) {
+                let recorded = record.output(Channel::Stderr, header.as_bytes());
+                live.append(Channel::Stderr, header.into_bytes(), recorded);
+            }
+        }
         let mut run = Execution {
             request,
             epoch,
             id,
             makeflags: &makeflags,
+            command_slot,
             live,
             record: &mut record,
         };
@@ -948,11 +983,19 @@ impl Daemon {
         if let Some(epoch) = run.epoch {
             roots.push(epoch.lease_root().to_path_buf());
         }
-        let (child, tree) = execute::spawn(run.request, argv, run.id, run.makeflags, &roots)
-            .map_err(|error| Reply::SpawnFailed {
-                not_found: error.kind() == std::io::ErrorKind::NotFound,
-                message: error.to_string(),
-            })?;
+        let command_pool = run.command_slot.then(|| self.pool.name());
+        let (child, tree) = execute::spawn(
+            run.request,
+            argv,
+            run.id,
+            run.makeflags,
+            &roots,
+            command_pool,
+        )
+        .map_err(|error| Reply::SpawnFailed {
+            not_found: error.kind() == std::io::ErrorKind::NotFound,
+            message: error.to_string(),
+        })?;
         let tree = Arc::new(tree);
         // From here on its clients never run the command themselves.
         run.live.spawned();
@@ -989,6 +1032,7 @@ impl Daemon {
                 epoch: run.epoch,
                 id: run.id,
                 makeflags: run.makeflags,
+                command_slot: run.command_slot,
                 live: run.live,
                 record: &mut *run.record,
             };
@@ -1012,6 +1056,7 @@ impl Daemon {
             epoch: run.epoch,
             id: run.id,
             makeflags: run.makeflags,
+            command_slot: run.command_slot,
             live: run.live,
             record: &mut *run.record,
         };
@@ -1294,6 +1339,8 @@ struct Execution<'a, 'r> {
     id: RunId,
     /// `CARGO_MAKEFLAGS` for its processes: its run pool.
     makeflags: &'a OsStr,
+    /// Whether its guardian must keep the host pool alive across daemon loss.
+    command_slot: bool,
     /// Its clients follow it here.
     live: &'a Live,
     record: &'a mut Recorder<'r>,
@@ -1305,6 +1352,22 @@ fn test_slots_wanted(asked: Option<u32>, share: f64) -> u32 {
     // A share is at most the pool's size, which fits a u32.
     let share = share.floor().max(1.0) as u32;
     asked.map_or(share, |asked| asked.clamp(1, share))
+}
+
+/// The exec's command-slot acquisition, when it was visible to the user, or
+/// its fallback without one after the bounded wait.
+fn exec_slot_header(id: RunId, acquired: bool, waited: Duration) -> Option<String> {
+    let waited_s = waited.as_secs_f64();
+    match (acquired, waited >= EXEC_WAIT_NOTICE) {
+        (true, true) => Some(format!(
+            "cargo-heli: {id}: got a command slot after {waited_s:.1}s\n"
+        )),
+        (false, _) => Some(format!(
+            "cargo-heli: {id}: no command slot after {waited_s:.1}s; running without one \
+             (cargo heli status shows the other runs)\n"
+        )),
+        (true, false) => None,
+    }
 }
 
 /// The header line of run `id`'s test phase.

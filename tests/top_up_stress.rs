@@ -6,14 +6,12 @@
 //!
 //! The cargos are the `jobs` fixture under the name `cargo`: jobserver
 //! clients that take slots for their jobs and give them back, logging when
-//! they hold one, with no compiler of their own. A cargo takes a slot before
-//! it starts the job it is for, so the process scan must count a live cargo
-//! as a holder: else the top-up, finding nothing compiling, would give the
-//! slots it holds to the pool again.
+//! they hold one, with no compiler of their own. Their open pool handles keep
+//! the top-up waiting: a cargo may have taken a slot for a job it has not
+//! started yet, and topping up then would give the same slot out twice (#26).
 //!
-//! This test has a binary of its own: the process scan sees every process
-//! of the user (on Windows, of the logon session). Its runtime is bounded:
-//! four rounds of 2 s of load, each followed by the wait for the top-up.
+//! This test has a binary of its own. Its runtime is bounded: four rounds of
+//! 2 s of load, each followed by the wait for the top-up.
 
 mod support;
 

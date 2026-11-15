@@ -81,6 +81,23 @@ pub struct Pool {
     withheld: Mutex<u32>,
 }
 
+/// A non-owning attachment that keeps an existing host pool alive. A command
+/// guardian holds one so a replacement daemon adopts, rather than recreates,
+/// the pool while an accounted command survives its daemon.
+pub struct Attachment {
+    _jobserver: platform::Jobserver,
+}
+
+impl Attachment {
+    /// Attaches to the existing pool `name`, without taking its ownership or
+    /// changing any slot. It is an error if the pool no longer exists.
+    pub fn attach(name: &OsStr) -> io::Result<Self> {
+        Ok(Self {
+            _jobserver: platform::Jobserver::attach(name)?,
+        })
+    }
+}
+
 /// How [`Pool::open`] found the pool.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Opened {
@@ -107,6 +124,11 @@ impl Pool {
             withheld: Mutex::new(0),
         };
         Ok((pool, opened))
+    }
+
+    /// The host pool's name, which a command guardian attaches to.
+    pub fn name(&self) -> &OsStr {
+        self.jobserver.name()
     }
 
     /// The value of `CARGO_MAKEFLAGS` that points a cargo at this pool.

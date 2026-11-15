@@ -111,6 +111,25 @@ impl Jobserver {
         Ok((jobserver, opened))
     }
 
+    /// Opens an existing FIFO without taking the pool's ownership lock or
+    /// filling it. Holding both descriptions keeps its remaining bytes alive.
+    pub fn attach(path: &OsStr) -> io::Result<Self> {
+        let auth = auth(path)?;
+        let path = PathBuf::from(path);
+        let metadata = fs::symlink_metadata(&path)?;
+        check_owned_fifo(&path, &metadata)?;
+        let fifo = open_nonblocking(&path)?;
+        let count = open_count(&path)?;
+        Ok(Self {
+            fifo,
+            count,
+            path,
+            _owner: None,
+            auth,
+            slots: 0,
+        })
+    }
+
     /// Releases the pool's lock, for a daemon that hands over
     /// (`crate::daemon::retiring`): the new daemon owns the pool from then
     /// on, and this one still lends its slots to its own runs.

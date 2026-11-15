@@ -103,6 +103,213 @@ fn a_run_knows_its_id() {
     );
 }
 
+/// An explicit exec holds one command slot even when its program knows
+/// nothing of the jobserver. A second exec starts only once the first has
+/// returned that slot, and says how long it waited.
+#[test]
+fn an_exec_without_a_jobserver_holds_a_command_slot() {
+    let fixture = Fixture::new("basic");
+    fixture.configure("[pool]\nslots = 1\n");
+    let echo = fixture.echo_args();
+    let starts = fixture.path("starts");
+    let start = |name: &str| {
+        let gate = fixture.path(&format!("{name}.gate"));
+        let child = fixture
+            .heli(["exec", "--"])
+            .arg(&echo)
+            .env("ECHO_STARTS", &starts)
+            .env("ECHO_WAIT_FOR", &gate)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("start heli exec");
+        (child, gate)
+    };
+    let started = |count: usize| {
+        std::fs::read_to_string(&starts).is_ok_and(|text| text.lines().count() == count)
+    };
+    let (first, first_gate) = start("first");
+    let status = fixture.wait_for_status("the first exec's command slot", |status| {
+        runs(status).len() == 1 && runs(status)[0]["slots"] == 1
+    });
+    assert_eq!(status["pool"]["free"], 0, "{status}");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !started(1) {
+        assert!(Instant::now() < deadline, "the first exec never started");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    let (second, second_gate) = start("second");
+    std::thread::sleep(Duration::from_millis(250));
+    assert!(started(1), "the second exec started without a slot");
+    std::fs::write(first_gate, "").expect("release the first exec");
+    assert_success(
+        &first.wait_with_output().expect("wait for the first exec"),
+        "the first exec",
+    );
+    fixture.wait_for_status("the second exec's command slot", |status| {
+        runs(status).len() == 1 && runs(status)[0]["slots"] == 1
+    });
+    while !started(2) {
+        assert!(Instant::now() < deadline, "the second exec never started");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    std::fs::write(second_gate, "").expect("release the second exec");
+    let second = second.wait_with_output().expect("wait for the second exec");
+    assert_success(&second, "the second exec");
+    assert!(
+        String::from_utf8_lossy(&second.stderr).contains("got a command slot after"),
+        "{}",
+        String::from_utf8_lossy(&second.stderr)
+    );
+    let waits = fixture.events_named("command-slot");
+    assert!(
+        waits.iter().any(|event| {
+            event["acquired"] == true && event["wait_ms"].as_u64().is_some_and(|ms| ms >= 200)
+        }),
+        "{waits:?}"
+    );
+    assert_eq!(fixture.status()["pool"]["free"], 1);
+}
+
+/// Lack of a command slot delays an exec, but never keeps it from running:
+/// after the bounded wait it proceeds without one and says so.
+#[test]
+fn an_exec_runs_without_a_command_slot_after_the_bounded_wait() {
+    let fixture = Fixture::new("basic");
+    fixture.configure("[pool]\nslots = 1\n");
+    let echo = fixture.echo_args();
+    let gate = fixture.path("gate");
+    let holder = fixture
+        .heli(["exec", "--"])
+        .arg(&echo)
+        .env("ECHO_WAIT_FOR", &gate)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("start the slot holder");
+    fixture.wait_for_status("the holder's command slot", |status| {
+        runs(status).len() == 1 && runs(status)[0]["slots"] == 1
+    });
+
+    let waiting = fixture
+        .heli(["exec", "--"])
+        .arg(&echo)
+        .output()
+        .expect("run the waiting exec");
+    assert_success(&waiting, "an exec without a command slot");
+    assert!(
+        String::from_utf8_lossy(&waiting.stderr)
+            .contains("no command slot after 5.0s; running without one"),
+        "{}",
+        String::from_utf8_lossy(&waiting.stderr)
+    );
+    std::fs::write(gate, "").expect("release the slot holder");
+    assert_success(
+        &holder.wait_with_output().expect("wait for the slot holder"),
+        "the slot holder",
+    );
+}
+
+/// A nested explicit exec shares its ancestor's accounted progress instead of
+/// waiting for a second command slot from the same one-slot pool.
+#[test]
+fn a_nested_exec_does_not_need_a_second_command_slot() {
+    let fixture = Fixture::new("basic");
+    fixture.configure("[pool]\nslots = 1\n");
+    let echo = fixture.echo_args();
+    let gate = fixture.path("gate");
+    let outer = fixture
+        .heli(["exec", "--"])
+        .arg(env!("CARGO_BIN_EXE_cargo-heli"))
+        .arg("exec")
+        .arg("--")
+        .arg(echo)
+        .env("ECHO_WAIT_FOR", &gate)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("start the nested execs");
+    let status = fixture.wait_for_status("both nested exec runs", |status| {
+        runs(status).len() == 2
+            && runs(status)
+                .iter()
+                .map(|run| run["slots"].as_u64().unwrap_or(0))
+                .sum::<u64>()
+                == 1
+    });
+    assert!(
+        runs(&status).iter().any(|run| run["slots"] == 1),
+        "{status}"
+    );
+    std::fs::write(gate, "").expect("release the nested exec");
+    let output = outer.wait_with_output().expect("wait for the nested execs");
+    assert_success(&output, "nested execs in a one-slot pool");
+    assert!(
+        !String::from_utf8_lossy(&output.stderr).contains("no command slot"),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+/// A daemon crash does not make a surviving exec's command slot free. An
+/// immediate second exec waits beyond the governor's two-second quiet window,
+/// until the old command has ended; the adopted pool later recovers.
+#[test]
+fn a_daemon_crash_does_not_free_a_live_execs_command_slot() {
+    let fixture = Fixture::new("basic");
+    fixture.configure("[pool]\nslots = 1\n");
+    let echo = fixture.echo_args();
+    let starts = fixture.path("starts");
+    let start = |name: &str| {
+        let gate = fixture.path(&format!("{name}.gate"));
+        let child = fixture
+            .heli(["exec", "--"])
+            .arg(&echo)
+            .env("ECHO_STARTS", &starts)
+            .env("ECHO_WAIT_FOR", &gate)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("start heli exec");
+        (child, gate)
+    };
+    let started = |count: usize| {
+        std::fs::read_to_string(&starts).is_ok_and(|text| text.lines().count() == count)
+    };
+    let (first, first_gate) = start("first");
+    let status = fixture.wait_for_status("the first exec's command slot", |status| {
+        runs(status).len() == 1 && runs(status)[0]["slots"] == 1 && started(1)
+    });
+    let daemon = support::daemon_pid(&status).expect("a daemon");
+    support::kill_process(daemon);
+    fixture.wait_for_status("the daemon to be gone", |status| status["daemon"].is_null());
+    let _disconnected = first
+        .wait_with_output()
+        .expect("wait for the disconnected client");
+
+    let (second, second_gate) = start("second");
+    std::thread::sleep(Duration::from_secs(3));
+    let started_early = started(2);
+    // Open both gates before asserting, so a failure leaves no orphan waiting.
+    std::fs::write(first_gate, "").expect("release the surviving exec");
+    std::fs::write(second_gate, "").expect("release the second exec");
+    let second = second.wait_with_output().expect("wait for the second exec");
+    assert_success(&second, "the second exec after the daemon crash");
+    assert!(started(2), "the second exec never started");
+    assert!(
+        !started_early,
+        "the surviving exec's command slot was freed while it was still running"
+    );
+    fixture.wait_for_status("the adopted pool to recover", |status| {
+        runs(status).is_empty() && status["pool"]["free"] == 1
+    });
+}
+
 /// `cargo heli build --quiet` of the three `slow-*` crates in the target
 /// directory `target` of its own, its build scripts logging to `log` and
 /// sleeping `sleep_ms`, started in the background.
