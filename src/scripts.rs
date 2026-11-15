@@ -161,8 +161,13 @@ struct Run {
     build: PathBuf,
     /// The store's `.crates/`.
     crates: PathBuf,
-    /// The script's package (`CARGO_MANIFEST_DIR`): immutable sources.
+    /// The script's package (`CARGO_MANIFEST_DIR`): immutable sources,
+    /// unless the package is one of the workspace's own.
     package: PathBuf,
+    /// The workspace and the state of its sources, for the script of one
+    /// of the workspace's own packages: its runs are shared between
+    /// worktrees whose sources are the same (`crates::Compilation`).
+    local: Option<crates::Members>,
 }
 
 /// What a kept run records.
@@ -192,12 +197,14 @@ impl Run {
         let build = crates::build_dir(&out)?;
         let crates = build.parent()?.parent()?.join(crates::DIR);
         let package = PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR")?);
+        let local = crates::Members::of_package(&package);
         Some(Self {
             program: program.to_path_buf(),
             out,
             build,
             crates,
             package,
+            local,
         })
     }
 
@@ -239,6 +246,9 @@ impl Run {
         };
         field("schema", &SCHEMA.to_le_bytes());
         field("program", crates::digest_of(&self.program)?.as_bytes());
+        if let Some(local) = &self.local {
+            field("tree", local.tree.as_bytes());
+        }
         for arg in args {
             field("arg", &self.placeheld(arg.to_str()?.as_bytes()).0);
         }
@@ -262,7 +272,16 @@ impl Run {
     /// profile cargo builds for.
     fn spellings(&self) -> Vec<(String, String)> {
         let mut spellings = Vec::new();
-        for (path, name) in [(&self.out, "out"), (&self.build, "build")] {
+        let workspace = self.local.as_ref().map(|local| PathBuf::from(&local.root));
+        let paths = [
+            (Some(&self.out), "out"),
+            (Some(&self.build), "build"),
+            (workspace.as_ref(), "workspace"),
+        ];
+        for (path, name) in paths {
+            let Some(path) = path else {
+                continue;
+            };
             let given = path.to_string_lossy().into_owned();
             let native = given.replace('/', "\\");
             let each = if cfg!(windows) {
@@ -589,6 +608,19 @@ impl Run {
             if path.starts_with(&self.package) {
                 continue;
             }
+            if let Some(local) = &self.local {
+                // The run's key holds the state of everything in the
+                // workspace; a file elsewhere (git's own, by which a script
+                // tells the commit) is this worktree's alone.
+                if path.starts_with(&local.root) {
+                    continue;
+                }
+                if !path.starts_with(&self.build) {
+                    return Err(std::io::Error::other(
+                        "the build script of a workspace's package watches a file outside the workspace",
+                    ));
+                }
+            }
             if path.is_dir() {
                 return Err(std::io::Error::other(
                     "the build script watches a directory outside its package",
@@ -790,6 +822,7 @@ mod tests {
             build: build.to_path_buf(),
             crates: build.join(".crates"),
             package: build.join("registry").join("pkg-1.0.0"),
+            local: None,
         }
     }
 

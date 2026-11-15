@@ -52,6 +52,9 @@
 //!                      # (docs/build-store.md#shared-crates); default false
 //! shared_scripts = true # with shared_crates: each registry crate's build
 //!                      # script run once per store; default false
+//! shared_members = true # with shared_crates: the workspace's own crates
+//!                      # compiled once for worktrees with the same
+//!                      # sources; default false
 //! crate_hours = 24     # tier 8: shared crates no build directory links
 //! ```
 //!
@@ -198,6 +201,10 @@ pub struct StoreConfig {
     /// is run once per store, and its output copied into every build
     /// directory (`crate::scripts`); default off.
     pub shared_scripts: bool,
+    /// With `shared_crates`: a workspace's own crates are compiled once for
+    /// every worktree whose sources are the same (`crate::crates`); default
+    /// off.
+    pub shared_members: bool,
     /// Tier 8: shared crates no build directory links, unused this many
     /// hours; default 24.
     pub crate_hours: Option<u64>,

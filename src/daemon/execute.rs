@@ -68,6 +68,7 @@ pub fn spawn(
     makeflags: &OsStr,
     roots: &[PathBuf],
     command_pool: Option<&OsStr>,
+    members: Option<&crate::crates::Members>,
 ) -> io::Result<(Child, Tree)> {
     let cwd = request.cwd();
     keep_sccache_server(request, &cwd);
@@ -104,6 +105,15 @@ pub fn spawn(
         command.env(COMMAND_POOL_VAR, pool);
     } else {
         command.env_remove(COMMAND_POOL_VAR);
+    }
+    // Never an outer run's: they name that run's workspace and sources.
+    command
+        .env_remove(crate::crates::ROOT_VAR)
+        .env_remove(crate::crates::TREE_VAR);
+    if let Some(members) = members {
+        command
+            .env(crate::crates::ROOT_VAR, &members.root)
+            .env(crate::crates::TREE_VAR, &members.tree);
     }
     let (mut child, tree) = tree::spawn(&mut command)?;
     if guarded {

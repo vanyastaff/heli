@@ -899,9 +899,9 @@ variables and files it names, and for nothing else. The limits follow:
 - A run is not kept when the program fails, when it names a directory to
   watch outside its package, when its `OUT_DIR` holds a link, or more than
   1 GiB.
-- The runs of workspace members' build scripts are never shared: heli
-  stands in only for programs it shares, those of packages that are not
-  local ones.
+- The runs of workspace members' build scripts are shared only with
+  `shared_members`, between worktrees with the same sources ([shared
+  workspace crates](#shared-workspace-crates)).
 - With `[cargo] home = "isolated"` the package's path differs in every
   worktree, and so does the key: nothing is shared.
 
@@ -915,6 +915,76 @@ build directory links: its bytes are its own, since every build directory
 holds a copy. `gc` lists it as `crate`, and [eviction](#eviction) takes
 it by tier 8. The list of a key's kept runs (`.crates/.scripts/<key>`, a
 line each) is rewritten without the evicted ones when a run is kept.
+
+## Shared workspace crates
+
+A worktree an agent has just made holds the sources of the branch it was
+made from, and so does the next agent's. With `[store] shared_members =
+true`, beside `shared_crates`, heli compiles the workspace's own crates
+once for every worktree whose sources are the same, and links the result
+into the others' build directories as it does a registry crate's. Off by
+default.
+
+cargo gives a workspace's own crate the same file names and `-C metadata`
+in every worktree: it hashes the package's path from the workspace's
+directory, not from the root of the disk. So the wrapper of [shared
+crates](#shared-crates) shares these compilations too, with what their
+sources being mutable asks for:
+
+- **The same sources, all of them.** The key of a workspace crate's entry
+  holds the state of the run's sources: the digest heli keys a run by
+  ([result store](result-store.md)), over every file of the worktree that
+  git does not ignore, tracked or not, and of the path dependencies
+  outside it. The daemon gives it to the run (`HELI_SHARED_TREE`), with
+  the workspace's directory (`HELI_SHARED_ROOT`). Two worktrees share a
+  crate only while every such file is the same in both. The compiler says
+  which files a crate reads, but a proc-macro reads what it likes without
+  telling anyone, anywhere in the workspace: nothing less than the same
+  sources everywhere makes two compilations the same.
+- **Every file the compiler read**, by its dep-info, is recorded with its
+  digest, in the package too, and checked on a hit: a file changed
+  between the moment the run was keyed and the moment the crate was
+  compiled makes an entry no other worktree's sources match.
+- **A crate that compiles a path of its worktree in is not shared.** Its
+  dep-info says so (`# env-dep:CARGO_MANIFEST_DIR=...`): the files its
+  tests read are another worktree's. `CARGO_MANIFEST_DIR` is not part of
+  the key for that reason.
+- **Incremental compilations are shared**, since cargo compiles every
+  local crate so. A hit compiles nothing and leaves no incremental cache;
+  the first change compiles the crate whole.
+- **A local package's build script** is shared like the crate, with
+  `shared_scripts`: its program is compiled once, and its run is kept
+  and replayed ([shared build scripts](#shared-build-scripts)) for
+  worktrees with the same sources. A script that generates code in an
+  order of its own (a hash map's) writes a different `OUT_DIR` in every
+  worktree, and without this every crate above it is compiled again. A
+  run is not kept when the script watches a file outside the workspace:
+  git's own files, by which a script tells the commit, are each
+  worktree's.
+- **Only the run's workspace.** The compiler's wrapper shares a local
+  crate only when cargo runs it in the workspace's directory the daemon
+  named. A cargo a test starts for another project compiles there as it
+  would without heli.
+
+After the first change in a worktree its sources are its own, and its
+crates are compiled there, as cargo decides: what was linked stays fresh
+until its own sources or dependencies change. The gain is the first build
+of a worktree, and any build of a worktree that is where another was.
+
+How much that gains depends on the machine. Measured on Windows with
+Defender's real-time protection, on a workspace of 39 crates (2026-11-15):
+a new worktree compiled nothing, all 823 units came from the store, and
+its first check still took 38-50 s, as long as without this setting. The
+processors were 15-25 % busy: every file a hit writes and every process
+it starts waits for the antivirus, about 1.6 s a unit by cargo's clock
+against 0.1 s inside heli. Where nothing scans new files the same hits
+cost what heli spends on them.
+
+What the same sources do not cover: a file git ignores that a proc-macro
+or a build script reads (an `.env`), a path a proc-macro compiles in from
+its own environment, and what a build script asks git without watching a
+file: two worktrees with the same files may be on different commits. A run heli cannot key (outside a git repository, or with
+`exec`) shares no local crate.
 
 ## Dependency epochs
 

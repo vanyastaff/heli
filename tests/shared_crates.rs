@@ -161,6 +161,8 @@ fn project_on(fixture: &Fixture, name: &str, vendor: &Path, dependency: &str) ->
             quoted(&build_dir)
         ),
     );
+    // As a project has it: what cargo builds is not part of its sources.
+    write(&root.join(".gitignore"), "target/\n");
     let git = std::process::Command::new("git")
         .args(["init", "--quiet"])
         .current_dir(&root)
@@ -170,9 +172,12 @@ fn project_on(fixture: &Fixture, name: &str, vendor: &Path, dependency: &str) ->
     root
 }
 
+/// Runs `cargo heli <args>` in `dir`, as a run of its own: two projects
+/// here have the same sources, and heli would answer for the second with
+/// the first one's saved verdict (docs/result-store.md).
 fn heli_in(fixture: &Fixture, dir: &Path, args: &[&str]) {
     let output = fixture
-        .heli(args.iter().copied())
+        .heli(["--cache", "off"].into_iter().chain(args.iter().copied()))
         .current_dir(dir)
         .env_remove("CARGO_TARGET_DIR")
         .output()
@@ -443,7 +448,7 @@ fn a_build_script_runs_once_for_every_build_directory() {
     let second = project_on(&fixture, "second", &vendor, "heli-script-dep");
     let runs = fixture.path("script-runs");
     let heli = |dir: &Path, command: &str, flavor: Option<&str>| {
-        let mut heli = fixture.heli([command, "--quiet"]);
+        let mut heli = fixture.heli(["--cache", "off", command, "--quiet"]);
         heli.current_dir(dir)
             .env_remove("CARGO_TARGET_DIR")
             .env("HELI_TEST_SCRIPT_RUNS", &runs);
@@ -563,6 +568,188 @@ fn without_the_setting_each_build_directory_runs_the_script() {
     }
     let ran = std::fs::read_to_string(&runs).expect("the runs");
     assert_eq!(ran.lines().count(), 2);
+}
+
+/// The entries of the store's shared crates that are of the crate `name`.
+fn entries_of(store: &Path, name: &str) -> usize {
+    entries(store)
+        .iter()
+        .filter(|(_, meta)| meta["crate_name"] == name)
+        .count()
+}
+
+/// With `shared_members`, a workspace's own crate is compiled once for
+/// two worktrees whose sources are the same, and both link it. Where a
+/// source differs, the crate is compiled there, and the first one's entry
+/// serves a third worktree like the first.
+#[test]
+fn a_workspace_crate_is_compiled_once_for_worktrees_with_the_same_sources() {
+    let fixture = Fixture::new("basic");
+    let store = fixture.path("store");
+    fixture.configure(&format!(
+        "[store]\npaths = ['{}']\nshared_crates = true\nshared_members = true\n",
+        store.display()
+    ));
+    let vendor = vendor(&fixture);
+    let first = project(&fixture, "first", &vendor);
+    let second = project(&fixture, "second", &vendor);
+    let third = project(&fixture, "third", &vendor);
+
+    heli_in(&fixture, &first, &["build", "--quiet"]);
+    assert_eq!(entries_of(&store, "consumer"), 1);
+    heli_in(&fixture, &second, &["build", "--quiet"]);
+    assert_eq!(
+        entries_of(&store, "consumer"),
+        1,
+        "the second worktree compiled the crate again"
+    );
+    let rlibs = built(&store, "libconsumer-");
+    assert_eq!(rlibs.len(), 2, "{rlibs:?}");
+    assert_eq!(
+        std::fs::read(&rlibs[0]).expect("read"),
+        std::fs::read(&rlibs[1]).expect("read")
+    );
+
+    // One source differs in the third: its crate is its own.
+    write(
+        &third.join("src/lib.rs"),
+        "pub fn value() -> u32 { heli_shared_dep::value() + 0 }\n\
+         #[test] fn reads_the_dependency() { assert_eq!(value(), 12); }\n",
+    );
+    heli_in(&fixture, &third, &["build", "--quiet"]);
+    assert_eq!(entries_of(&store, "consumer"), 2);
+    let rlibs = built(&store, "libconsumer-");
+    assert_eq!(rlibs.len(), 3, "{rlibs:?}");
+
+    // What was linked is what each worktree's sources say.
+    for project in [&first, &second, &third] {
+        heli_in(&fixture, project, &["test", "--quiet"]);
+    }
+}
+
+/// With `shared_scripts` too, the build script of a workspace's own crate
+/// runs once for worktrees with the same sources. One that writes
+/// something else on every run, as a generator that walks a hash map
+/// does, then gives every worktree the same `OUT_DIR`, and the crate that
+/// includes it is compiled once.
+#[test]
+fn a_workspace_crates_build_script_runs_once_for_worktrees_with_the_same_sources() {
+    let fixture = Fixture::new("basic");
+    let store = fixture.path("store");
+    fixture.configure(&format!(
+        "[store]\npaths = ['{}']\nshared_crates = true\nshared_scripts = true\n\
+         shared_members = true\n",
+        store.display()
+    ));
+    let vendor = vendor(&fixture);
+    let runs = fixture.path("script-runs");
+    let script = "use std::io::Write;\n\
+        fn main() {\n    \
+        let out = std::env::var(\"OUT_DIR\").unwrap();\n    \
+        let runs = std::env::var(\"HELI_TEST_SCRIPT_RUNS\").unwrap();\n    \
+        let mut runs = std::fs::OpenOptions::new().create(true).append(true).open(runs).unwrap();\n    \
+        runs.write_all(b\"run\\n\").unwrap();\n    \
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap();\n    \
+        let own = format!(\"// {}\\npub const OWN: u32 = 0;\\n\", now.as_nanos());\n    \
+        std::fs::write(format!(\"{out}/own.rs\"), own).unwrap();\n    \
+        println!(\"cargo::rerun-if-changed=build.rs\");\n}\n";
+    let source = "include!(concat!(env!(\"OUT_DIR\"), \"/own.rs\"));\n\
+        pub fn value() -> u32 { heli_shared_dep::value() + OWN }\n\
+        #[test] fn reads_the_dependency() { assert_eq!(value(), 12); }\n";
+    let heli = |dir: &Path, command: &str| {
+        let output = fixture
+            .heli(["--cache", "off", command, "--quiet"])
+            .current_dir(dir)
+            .env_remove("CARGO_TARGET_DIR")
+            .env("HELI_TEST_SCRIPT_RUNS", &runs)
+            .output()
+            .expect("run heli");
+        assert_success(&output, &format!("cargo heli {command}"));
+    };
+    let projects: Vec<PathBuf> = ["first", "second"]
+        .iter()
+        .map(|name| {
+            let project = project(&fixture, name, &vendor);
+            write(&project.join("build.rs"), script);
+            write(&project.join("src/lib.rs"), source);
+            project
+        })
+        .collect();
+    for project in &projects {
+        heli(project, "build");
+    }
+
+    let ran = std::fs::read_to_string(&runs).expect("the runs");
+    assert_eq!(ran.lines().count(), 1, "the script ran in both worktrees");
+    let libraries = entries(&store)
+        .iter()
+        .filter(|(_, meta)| {
+            meta["files"].as_array().is_some_and(|files| {
+                files.iter().any(|file| {
+                    file.as_str()
+                        .is_some_and(|file| file.starts_with("libconsumer-"))
+                })
+            })
+        })
+        .count();
+    assert_eq!(libraries, 1, "the crate was compiled in both worktrees");
+    let generated = artifacts(&store, "own", ".rs");
+    assert_eq!(generated.len(), 2, "{generated:?}");
+    assert_eq!(
+        std::fs::read(&generated[0]).expect("read"),
+        std::fs::read(&generated[1]).expect("read")
+    );
+    for project in &projects {
+        heli(project, "test");
+    }
+}
+
+/// A workspace's own crate that compiles its directory in is another
+/// crate in every worktree: it is never shared.
+#[test]
+fn a_workspace_crate_that_names_its_directory_is_compiled_in_every_worktree() {
+    let fixture = Fixture::new("basic");
+    let store = fixture.path("store");
+    fixture.configure(&format!(
+        "[store]\npaths = ['{}']\nshared_crates = true\nshared_members = true\n",
+        store.display()
+    ));
+    let vendor = vendor(&fixture);
+    let source = "pub fn value() -> u32 { heli_shared_dep::value() }\n\
+                  pub fn directory() -> &'static str { env!(\"CARGO_MANIFEST_DIR\") }\n\
+                  #[test] fn names_its_own_directory() {\n    \
+                  assert!(std::path::Path::new(directory()).join(\"Cargo.toml\").is_file());\n    \
+                  assert_eq!(\n        \
+                  std::fs::canonicalize(directory()).unwrap(),\n        \
+                  std::fs::canonicalize(std::env::current_dir().unwrap()).unwrap()\n    );\n}\n";
+    for name in ["first", "second"] {
+        let project = project(&fixture, name, &vendor);
+        write(&project.join("src/lib.rs"), source);
+        heli_in(&fixture, &project, &["build", "--quiet"]);
+        // cargo runs a package's tests in the package's directory.
+        heli_in(&fixture, &project, &["test", "--quiet"]);
+    }
+    assert_eq!(entries_of(&store, "consumer"), 0);
+    assert_eq!(built(&store, "libconsumer-").len(), 2);
+}
+
+/// Without `shared_members`, a workspace's own crate is compiled in every
+/// worktree.
+#[test]
+fn without_the_setting_a_workspace_crate_is_compiled_in_every_worktree() {
+    let fixture = Fixture::new("basic");
+    let store = fixture.path("store");
+    fixture.configure(&format!(
+        "[store]\npaths = ['{}']\nshared_crates = true\n",
+        store.display()
+    ));
+    let vendor = vendor(&fixture);
+    for name in ["first", "second"] {
+        let project = project(&fixture, name, &vendor);
+        heli_in(&fixture, &project, &["build", "--quiet"]);
+    }
+    assert_eq!(entries_of(&store, "consumer"), 0);
+    assert_eq!(built(&store, "libconsumer-").len(), 2);
 }
 
 /// Without the setting, nothing is shared.

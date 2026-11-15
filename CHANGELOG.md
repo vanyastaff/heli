@@ -4,6 +4,16 @@
 
 ### Added
 
+- **Shared workspace crates** (`[store] shared_members = true`, with
+  `shared_crates`; off by default). A workspace's own crates are compiled
+  once for every worktree whose sources are the same, all of them, and
+  linked into the others: a worktree just made from a branch another
+  worktree built compiles nothing of the workspace. With `shared_scripts`
+  the workspace's build scripts are shared the same way. A crate that
+  compiles its own directory in (`env!("CARGO_MANIFEST_DIR")`) is
+  compiled in every worktree. Where an antivirus checks every new file
+  and process, a hit costs about what the compile did: no time was gained
+  on Windows with Defender (docs/build-store.md#shared-workspace-crates).
 - **Shared build scripts** (`[store] shared_scripts = true`, with
   `shared_crates`; off by default). The build script of a registry
   dependency runs once per store: heli stands in for the script's program,

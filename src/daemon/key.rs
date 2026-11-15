@@ -48,6 +48,14 @@ pub struct Snapshot {
     tree: Vec<u8>,
 }
 
+impl Snapshot {
+    /// What tells this state of the sources from every other: the same in
+    /// two worktrees whose files are the same.
+    pub fn identity(&self) -> &[u8] {
+        &self.tree
+    }
+}
+
 /// A run's key: the digest that names its marker, and the snapshot it was
 /// computed from.
 #[derive(Debug, Clone)]

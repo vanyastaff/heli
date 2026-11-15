@@ -58,6 +58,87 @@ pub const VAR: &str = "HELI_SHARED_CRATES";
 /// The directory of the entries, in a store.
 pub const DIR: &str = ".crates";
 
+/// Set, to `1`, in the environment of a run that shares its workspace's
+/// own crates (`[store] shared_members`).
+pub const MEMBERS_VAR: &str = "HELI_SHARED_MEMBERS";
+
+/// The workspace such a run builds: where cargo runs the compiler for its
+/// members. The daemon sets it for the run's process.
+pub const ROOT_VAR: &str = "HELI_SHARED_ROOT";
+
+/// The state of the sources such a run builds: the same in two worktrees
+/// whose files are the same (`daemon::key::Snapshot`). The daemon sets it.
+pub const TREE_VAR: &str = "HELI_SHARED_TREE";
+
+/// The placeholder for the workspace's directory in what an entry of one
+/// of its own crates records.
+const WORKSPACE: &str = "\u{1}heli-workspace\u{1}";
+
+/// What a run that shares its workspace's own crates tells the compiler's
+/// wrapper.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Members {
+    /// The workspace's directory, as cargo spells it.
+    pub root: OsString,
+    /// The state of its sources.
+    pub tree: String,
+}
+
+impl Members {
+    /// What the run of `request` tells the wrapper, its sources in the
+    /// state `tree`: something only where the request asks for it and its
+    /// workspace is found.
+    pub fn of(request: &crate::protocol::RunRequest, tree: &[u8]) -> Option<Self> {
+        let asked = request.env.iter().any(|(name, value)| {
+            crate::environment::same_name(&name.0, MEMBERS_VAR) && value.0 == "1"
+        });
+        if !asked {
+            return None;
+        }
+        let workspace = crate::store::probe::Probe::request(request)
+            .members()
+            .ok()?;
+        Some(Self {
+            root: workspace.root.into_os_string(),
+            tree: String::from_utf8(tree.to_vec()).ok()?,
+        })
+    }
+
+    /// What this process was told of the workspace the package in
+    /// `package` is in: for the build script of one of the workspace's own
+    /// packages, which cargo runs in the package's directory.
+    pub(crate) fn of_package(package: &Path) -> Option<Self> {
+        let var = |name: &str| std::env::var_os(name).filter(|value| !value.is_empty());
+        if var(MEMBERS_VAR)? != "1" {
+            return None;
+        }
+        let root = var(ROOT_VAR)?;
+        package.starts_with(&root).then_some(Self {
+            root,
+            tree: var(TREE_VAR)?.into_string().ok()?,
+        })
+    }
+
+    /// What this process was told, when it compiles in that workspace:
+    /// cargo runs the compiler for a workspace's own crates in the
+    /// workspace's directory. A nested cargo (a test that builds another
+    /// project) compiles elsewhere, and its crates are not this run's.
+    fn here() -> Option<Self> {
+        let var = |name: &str| std::env::var_os(name).filter(|value| !value.is_empty());
+        if var(MEMBERS_VAR)? != "1" {
+            return None;
+        }
+        let root = var(ROOT_VAR)?;
+        let cwd = std::env::current_dir().ok()?;
+        let same = cwd == Path::new(&root)
+            || fs::canonicalize(&cwd).ok()? == fs::canonicalize(&root).ok()?;
+        same.then_some(Self {
+            root: cwd.into_os_string(),
+            tree: var(TREE_VAR)?.into_string().ok()?,
+        })
+    }
+}
+
 /// The placeholder for the build directory in what an entry records.
 const BUILD: &str = "\u{1}heli-build\u{1}";
 
@@ -124,6 +205,9 @@ pub fn environment(
     ];
     if config.shared_scripts {
         variables.push((crate::scripts::VAR, OsString::from("1")));
+    }
+    if config.shared_members {
+        variables.push((MEMBERS_VAR, OsString::from("1")));
     }
     variables
 }
@@ -259,7 +343,19 @@ fn code(status: ExitStatus) -> i32 {
     status.code().unwrap_or(1)
 }
 
-/// A compilation of a registry crate in a build directory of a store.
+/// A compilation heli shares, in a build directory of a store: of a crate
+/// that is not a local package (a registry, git or vendored one, whose
+/// sources never change), or of one of the workspace's own.
+///
+/// **A workspace's own crate** is shared between worktrees whose sources
+/// are the same, all of them: the entry's key holds the state of the run's
+/// sources ([`TREE_VAR`]). The compiler's dep-info names the files a crate
+/// reads, and each is recorded with its digest; but a proc-macro reads
+/// what it likes without telling anyone, in any directory of the
+/// workspace, so nothing less than the same sources everywhere makes two
+/// compilations the same. A crate that compiles its own directory in
+/// (`env!("CARGO_MANIFEST_DIR")`, for the files its tests read) is not
+/// shared: the path is another worktree's.
 #[derive(Debug)]
 struct Compilation {
     crate_name: String,
@@ -278,20 +374,25 @@ struct Compilation {
     build: PathBuf,
     /// The store's `.crates/`.
     crates: PathBuf,
-    /// The package's directory (`CARGO_MANIFEST_DIR`): immutable sources.
+    /// The package's directory (`CARGO_MANIFEST_DIR`): immutable sources,
+    /// unless the package is one of the workspace's own.
     sources: PathBuf,
+    /// The workspace and the state of its sources, for one of its own
+    /// crates.
+    local: Option<Members>,
 }
 
 impl Compilation {
     /// The compilation `args` ask for, when it is one heli shares.
     fn of(args: &[OsString]) -> Option<Self> {
         let sources = PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR")?);
-        Self::of_package(args, sources)
+        Self::of_package(args, sources, Members::here())
     }
 
     /// The compilation `args` ask for of the package in `sources`, when it
-    /// is one heli shares.
-    fn of_package(args: &[OsString], sources: PathBuf) -> Option<Self> {
+    /// is one heli shares; `members` is what the run says of its
+    /// workspace's own crates, if it shares them.
+    fn of_package(args: &[OsString], sources: PathBuf, members: Option<Members>) -> Option<Self> {
         let text: Vec<&str> = args.iter().map(|arg| arg.to_str()).collect::<Option<_>>()?;
         let value = |flag: &str| {
             text.iter()
@@ -308,9 +409,16 @@ impl Compilation {
                 option.strip_prefix(prefix.as_str()).map(str::to_owned)
             })
         };
-        if codegen("incremental").is_some() || value("--cap-lints") != Some("allow") {
-            return None;
-        }
+        // cargo caps the lints of every package that is not a local one,
+        // and compiles only local ones incrementally.
+        let local = if value("--cap-lints") == Some("allow") {
+            if codegen("incremental").is_some() {
+                return None;
+            }
+            None
+        } else {
+            Some(members?)
+        };
         let crate_name = value("--crate-name")?.to_owned();
         // cargo 1.100 names a build script's files for the crate alone: its
         // unit has a directory of its own.
@@ -353,6 +461,7 @@ impl Compilation {
             build,
             crates,
             sources,
+            local,
         })
     }
 
@@ -398,6 +507,9 @@ impl Compilation {
         };
         field("schema", &SCHEMA.to_le_bytes());
         field("rustc", &version.stdout);
+        if let Some(local) = &self.local {
+            field("tree", local.tree.as_bytes());
+        }
         for arg in args {
             field("arg", self.placeheld(arg.to_str()?).as_bytes());
         }
@@ -411,7 +523,9 @@ impl Compilation {
             .filter_map(|(name, value)| Some((name.into_string().ok()?, value.into_string().ok()?)))
             .filter(|(name, _)| {
                 name.starts_with("CARGO_PKG_")
-                    || name.starts_with("CARGO_MANIFEST_")
+                    // A local package's directory is its worktree's: a
+                    // crate that compiles it in says so in its dep-info.
+                    || (name.starts_with("CARGO_MANIFEST_") && self.local.is_none())
                     || name == "CARGO_CRATE_NAME"
                     || name == "OUT_DIR"
             })
@@ -437,14 +551,24 @@ impl Compilation {
         Some(hex(&hasher.finalize()))
     }
 
-    /// `text` with the build directory replaced by the placeholder.
+    /// `text` with the build directory replaced by its placeholder, and
+    /// for a workspace's own crate the workspace's directory by its.
     fn placeheld(&self, text: &str) -> String {
-        text.replace(self.build.to_str().unwrap_or("\u{0}"), BUILD)
+        let text = text.replace(self.build.to_str().unwrap_or("\u{0}"), BUILD);
+        match self.local.as_ref().and_then(|local| local.root.to_str()) {
+            Some(root) => text.replace(root, WORKSPACE),
+            None => text,
+        }
     }
 
-    /// `text` with the placeholder replaced by the build directory.
+    /// `text` with the placeholders replaced by the build directory and
+    /// the workspace's.
     fn placed(&self, text: &str) -> String {
-        text.replace(BUILD, &self.build.to_string_lossy())
+        let text = text.replace(BUILD, &self.build.to_string_lossy());
+        match &self.local {
+            Some(local) => text.replace(WORKSPACE, &local.root.to_string_lossy()),
+            None => text,
+        }
     }
 
     /// Links what `entry` holds into the output directory, when it holds
@@ -688,6 +812,20 @@ impl Compilation {
             Some((_, text)) => self.inputs(text),
             None => (Vec::new(), Vec::new()),
         };
+        // A workspace's own crate that compiled a path of its worktree in,
+        // or read a file that is gone, is this worktree's alone: its files
+        // are in place, and no entry is made of them.
+        let own = self.local.is_some()
+            && (dep_info.is_none()
+                || read.iter().any(|(_, digest)| digest.is_empty())
+                || env.iter().any(|(_, value)| {
+                    value
+                        .as_deref()
+                        .is_some_and(|value| value.contains(WORKSPACE))
+                }));
+        if own {
+            return fs::remove_dir_all(staging);
+        }
         let meta = Meta {
             schema: SCHEMA,
             crate_name: self.crate_name.clone(),
@@ -736,18 +874,24 @@ impl Compilation {
             };
             for dep in deps {
                 let path = PathBuf::from(&dep);
-                if path.starts_with(&self.sources) || path.starts_with(&self.out_dir) {
+                // A package that is not local never changes; a local one
+                // is read file by file, by paths from the workspace.
+                let immutable = self.local.is_none() && path.starts_with(&self.sources);
+                if immutable || path.starts_with(&self.out_dir) {
                     continue;
                 }
-                let text = dep.clone();
+                let text = self.placeheld(&dep);
                 if read
                     .iter()
                     .any(|(known, _): &(String, String)| *known == text)
                 {
                     continue;
                 }
-                if let Some(digest) = digest_of(&path) {
-                    read.push((self.placeheld(&text), digest));
+                match digest_of(&path) {
+                    Some(digest) => read.push((text, digest)),
+                    // A file it read and nobody can: not one to share.
+                    None if self.local.is_some() => read.push((text, String::new())),
+                    None => {}
                 }
             }
         }
@@ -1026,7 +1170,7 @@ mod tests {
             "/home/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f"
         };
         let package = Path::new(registry).join("memchr-2.8.3");
-        let of = |args: &[OsString]| Compilation::of_package(args, package.clone());
+        let of = |args: &[OsString]| Compilation::of_package(args, package.clone(), None);
         let build = Path::new(if cfg!(windows) {
             r"D:\heli-cache"
         } else {
@@ -1083,10 +1227,35 @@ mod tests {
             build.parent().unwrap().parent().unwrap().join(DIR)
         );
         assert_eq!(compilation.sources, package);
-        // A workspace member: lints not capped.
+        // A workspace member: lints not capped. It is shared only in a run
+        // that says which workspace and which sources it builds, and then
+        // also when compiled incrementally, and so is its build script.
         let mut member = shared.clone();
         member.truncate(member.len() - 2);
         assert!(of(&member).is_none());
+        member.extend(args(&["-C", "incremental=/x"]));
+        let members = Members {
+            root: OsString::from("/work/tree"),
+            tree: "0123abcd".to_owned(),
+        };
+        let own = Compilation::of_package(&member, package.clone(), Some(members.clone()))
+            .expect("shared");
+        assert_eq!(own.local, Some(members.clone()));
+        assert_eq!(
+            own.placed(&own.placeheld("/work/tree/crates/a/src/lib.rs")),
+            "/work/tree/crates/a/src/lib.rs"
+        );
+        assert!(!own.placeheld("/work/tree/crates/a").contains("/work/tree"));
+        // A crate that is not local is none of the run's own.
+        let capped = Compilation::of_package(&shared, package.clone(), Some(members.clone()));
+        assert_eq!(capped.expect("shared").local, None);
+        let mut script = member.clone();
+        script[1] = OsString::from("build_script_build");
+        let kind = script.iter().position(|arg| arg == "--crate-type").unwrap();
+        script[kind + 1] = OsString::from("bin");
+        let script =
+            Compilation::of_package(&script, package.clone(), Some(members)).expect("shared");
+        assert!(script.script && script.local.is_some());
         // Incremental.
         let mut incremental = shared.clone();
         incremental.extend(args(&["-C", "incremental=/x"]));
@@ -1097,7 +1266,7 @@ mod tests {
         outside[at + 1] = OsString::from("/work/target/debug/deps");
         assert!(of(&outside).is_none());
         // A crate root outside its package.
-        assert!(Compilation::of_package(&shared, build.join("elsewhere")).is_none());
+        assert!(Compilation::of_package(&shared, build.join("elsewhere"), None).is_none());
     }
 
     /// The store's build directory `D:\heli-cache\c2\bc1f29c69ee791`, or its
@@ -1209,7 +1378,7 @@ mod tests {
             "--cap-lints",
             "allow",
         ]);
-        let compilation = Compilation::of_package(&script, package).expect("shared");
+        let compilation = Compilation::of_package(&script, package, None).expect("shared");
         assert_eq!(compilation.crate_name, "build_script_build");
         assert_eq!(compilation.extra, "");
         assert_eq!(compilation.build, build);
@@ -1246,6 +1415,7 @@ mod tests {
             build: dir.path().to_path_buf(),
             crates: dir.path().to_path_buf(),
             sources: dir.path().to_path_buf(),
+            local: None,
         };
         assert_eq!(
             compilation.outputs(dir.path()),
@@ -1280,6 +1450,7 @@ mod tests {
             build: dir.path().to_path_buf(),
             crates: dir.path().to_path_buf(),
             sources: dir.path().to_path_buf(),
+            local: None,
         };
         assert_eq!(
             compilation.outputs(dir.path()),
@@ -1359,6 +1530,7 @@ mod tests {
             build: dir.path().to_path_buf(),
             crates: dir.path().to_path_buf(),
             sources: dir.path().to_path_buf(),
+            local: None,
         };
         assert_eq!(
             compilation.outputs(dir.path()),

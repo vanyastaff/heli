@@ -879,12 +879,19 @@ impl Daemon {
                 live.append(Channel::Stderr, header.into_bytes(), recorded);
             }
         }
+        // Where the workspace's own crates are shared, the compiler's
+        // wrapper is told which workspace this run builds and the state of
+        // its sources (`crate::crates`).
+        let members = key
+            .as_ref()
+            .and_then(|key| crate::crates::Members::of(request, key.snapshot.identity()));
         let mut run = Execution {
             request,
             epoch,
             id,
             makeflags: &makeflags,
             command_slot,
+            members: members.as_ref(),
             live,
             record: &mut record,
         };
@@ -991,6 +998,7 @@ impl Daemon {
             run.makeflags,
             &roots,
             command_pool,
+            run.members,
         )
         .map_err(|error| Reply::SpawnFailed {
             not_found: error.kind() == std::io::ErrorKind::NotFound,
@@ -1033,6 +1041,7 @@ impl Daemon {
                 id: run.id,
                 makeflags: run.makeflags,
                 command_slot: run.command_slot,
+                members: run.members,
                 live: run.live,
                 record: &mut *run.record,
             };
@@ -1057,6 +1066,7 @@ impl Daemon {
             id: run.id,
             makeflags: run.makeflags,
             command_slot: run.command_slot,
+            members: run.members,
             live: run.live,
             record: &mut *run.record,
         };
@@ -1341,6 +1351,9 @@ struct Execution<'a, 'r> {
     makeflags: &'a OsStr,
     /// Whether its guardian must keep the host pool alive across daemon loss.
     command_slot: bool,
+    /// Its workspace and the state of its sources, where the workspace's
+    /// own crates are shared.
+    members: Option<&'a crate::crates::Members>,
     /// Its clients follow it here.
     live: &'a Live,
     record: &'a mut Recorder<'r>,
