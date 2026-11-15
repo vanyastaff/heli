@@ -141,7 +141,12 @@ fn an_exec_without_a_jobserver_holds_a_command_slot() {
     }
 
     let (second, second_gate) = start("second");
-    std::thread::sleep(Duration::from_millis(250));
+    // Once the daemon has the second run it asks for the slot; on a busy
+    // machine its client takes longer than any fixed wait to get there.
+    fixture.wait_for_status("the second exec to be listed", |status| {
+        runs(status).len() == 2
+    });
+    std::thread::sleep(Duration::from_millis(400));
     assert!(started(1), "the second exec started without a slot");
     std::fs::write(first_gate, "").expect("release the first exec");
     assert_success(
