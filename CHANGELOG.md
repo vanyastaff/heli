@@ -1,5 +1,30 @@
 # Changelog
 
+## 0.0.11
+
+After upgrading, run `cargo heli restart` (or `cargo heli self-upgrade`,
+which replaces the daemon itself).
+
+### Added
+
+- **Concurrent heavy-link limiter (`[pool] link_slots = N`).** Caps the
+  number of simultaneous heavy linker invocations (`bin`, `--test`,
+  `dylib`, `cdylib`, `proc-macro`) across all runs on the host using
+  OS-released lock files in `<state>/link-slots/`, preventing commit-limit
+  OOM spikes when many test binaries link at once. Off by default.
+- **`cargo heli doctor` checks for `wild` linker and Windows NTFS build
+  stores.** `doctor` now warns about `wild` alongside `mold` and `lld`
+  (recommending `[pool] link_slots`), and on Windows reports when a build
+  store sits on NTFS with guidance on Windows Defender exclusions or Dev
+  Drive (ReFS).
+
+### Changed
+
+- **BLAKE3 for source and shared-crate hashing.** Replaced SHA-256 with
+  SIMD-accelerated `blake3` in source-tree keying (`src/source.rs`) and
+  shared-crate artifact/key digests (`src/crates.rs`), speeding up hashing
+  of large `.rlib` files and multi-thousand-file worktrees.
+
 ## 0.0.10
 
 After upgrading, run `cargo heli restart` (or `cargo heli self-upgrade`,

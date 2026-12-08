@@ -188,9 +188,16 @@ pub fn run(mut invocation: Invocation, depth: u32) -> ! {
         eprintln!("cargo-heli: {reason}");
         std::process::exit(USAGE);
     });
-    // Each registry crate compiled once (`crate::crates`, #139).
+    // Each registry crate compiled once (`crate::crates`, #139), and optional
+    // concurrent heavy-link limiting (`[pool] link_slots`).
     if let Ok(cwd) = std::env::current_dir() {
-        dependency_env.extend(crate::crates::environment(&config.store, &cwd));
+        let state_dir = locations.as_ref().ok().map(|loc| loc.state_dir.as_path());
+        dependency_env.extend(crate::crates::environment(
+            &config.store,
+            &config.pool,
+            state_dir,
+            &cwd,
+        ));
     }
     // A store whose volume is under its floor sends the build elsewhere
     // (`crate::store::placement`, #135).

@@ -95,6 +95,9 @@ pub struct Inputs {
     /// The store's volume's free bytes, and `[store] floor_mb` in bytes,
     /// when both are known.
     pub store_space: Option<(u64, u64)>,
+    /// The filesystem name of `store`'s volume on Windows (e.g. `"NTFS"` or
+    /// `"ReFS"`), when known.
+    pub store_fs: Option<String>,
     /// The event log's lines, oldest first (the rotated file, then the
     /// current one).
     pub events: Vec<String>,
@@ -324,6 +327,9 @@ pub fn gather(cwd: &Path) -> Inputs {
             }
         }
     }
+    if let Some(store) = &inputs.store {
+        inputs.store_fs = volume_filesystem(store);
+    }
     let status = crate::client::daemon_status();
     inputs.daemon_version = status
         .as_ref()
@@ -349,6 +355,44 @@ pub fn gather(cwd: &Path) -> Inputs {
         }
     }
     inputs
+}
+
+/// The filesystem name of `path`'s volume on Windows (`"NTFS"`, `"ReFS"`,
+/// etc.); `None` elsewhere or if it cannot be queried.
+#[cfg(windows)]
+fn volume_filesystem(path: &Path) -> Option<String> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::GetVolumeInformationW;
+
+    let root = crate::store::volume::root(path)?;
+    let wide: Vec<u16> = root.as_os_str().encode_wide().chain([0]).collect();
+    let mut fs_name = [0u16; 64];
+    // SAFETY: NUL-terminated root path and valid output buffer.
+    let ok = unsafe {
+        GetVolumeInformationW(
+            wide.as_ptr(),
+            std::ptr::null_mut(),
+            0,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            fs_name.as_mut_ptr(),
+            fs_name.len() as u32,
+        )
+    };
+    if ok == 0 {
+        return None;
+    }
+    let len = fs_name
+        .iter()
+        .position(|&c| c == 0)
+        .unwrap_or(fs_name.len());
+    String::from_utf16(&fs_name[..len]).ok()
+}
+
+#[cfg(not(windows))]
+fn volume_filesystem(_path: &Path) -> Option<String> {
+    None
 }
 
 /// The versions of cargo-heli that `crates_toml`, the text of the Cargo
@@ -550,7 +594,7 @@ pub fn diagnose(inputs: &Inputs) -> Report {
             );
         }
     }
-    for linker in ["mold", "lld"] {
+    for linker in ["mold", "lld", "wild"] {
         let table = |(_, table): &(PathBuf, toml::Table)| {
             names_linker(&toml::Value::Table(table.clone()), linker, false)
         };
@@ -561,7 +605,7 @@ pub fn diagnose(inputs: &Inputs) -> Report {
                 format!(
                     "{linker} does not follow the jobserver: a link uses every core, whatever the pool allows."
                 ),
-                "Expect memory spikes while linking; the memory governor is the only lever.",
+                "Expect memory spikes while linking; set [pool] link_slots to cap concurrent heavy links.",
             );
         }
     }
@@ -617,6 +661,20 @@ pub fn diagnose(inputs: &Inputs) -> Report {
                 gib(floor)
             ),
             "Run `cargo heli gc` (or `cargo heli gc --superseded`), and check `cargo heli gc --dry-run` for what is left alone and why.",
+        );
+    }
+    if let (Some(store), Some("NTFS")) = (&inputs.store, inputs.store_fs.as_deref()) {
+        add(
+            "store-ntfs",
+            "note",
+            format!(
+                "The build store {} is on NTFS: real-time antivirus scanning slows builds and hard links cannot isolate mtimes.",
+                store.display()
+            ),
+            &format!(
+                "Add Windows Defender exclusions for {} (and your Cargo home), or move the store to a Windows Dev Drive (ReFS).",
+                store.display()
+            ),
         );
     }
     if let Some(unmet) = &inputs.unmet_budget {

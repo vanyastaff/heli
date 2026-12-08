@@ -49,11 +49,16 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
 
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 
 /// Set, to `1`, in the environment of a run whose `RUSTC_WRAPPER` is heli:
 /// the process cargo starts as the wrapper is this module's.
 pub const VAR: &str = "HELI_SHARED_CRATES";
+
+/// Maximum concurrent heavy linker invocations (`[pool] link_slots`).
+pub const LINK_SLOTS_VAR: &str = "HELI_LINK_SLOTS";
+
+/// Directory holding the per-slot lock files for [`LINK_SLOTS_VAR`].
+pub const LINK_DIR_VAR: &str = "HELI_LINK_DIR";
 
 /// The directory of the entries, in a store.
 pub const DIR: &str = ".crates";
@@ -151,7 +156,9 @@ const SCHEMA: u32 = 2;
 /// a compiler to run (`rustc`, or `clippy-driver` as cargo's workspace
 /// wrapper), not a command of heli's run in a run that has it set.
 pub fn wrapping(args: &[OsString]) -> bool {
-    std::env::var_os(VAR).is_some_and(|value| value == "1")
+    let active = std::env::var_os(VAR).is_some_and(|value| value == "1")
+        || std::env::var_os(LINK_SLOTS_VAR).is_some_and(|value| !value.is_empty());
+    active
         && args.get(1).is_some_and(|program| {
             Path::new(program)
                 .file_stem()
@@ -161,15 +168,19 @@ pub fn wrapping(args: &[OsString]) -> bool {
 }
 
 /// The variables that make heli the `RUSTC_WRAPPER` of a run in `cwd`, when
-/// `[store] shared_crates` is on and no other wrapper is configured: a
-/// variable (`RUSTC_WRAPPER`, `CARGO_BUILD_RUSTC_WRAPPER`, inherited from a
-/// parent run too) or `build.rustc-wrapper` in a Cargo configuration that
-/// reaches `cwd`, the user's own (sccache) wins.
+/// `[store] shared_crates` or `[pool] link_slots` is enabled and no other
+/// wrapper is configured: a variable (`RUSTC_WRAPPER`,
+/// `CARGO_BUILD_RUSTC_WRAPPER`, inherited from a parent run too) or
+/// `build.rustc-wrapper` in a Cargo configuration that reaches `cwd`, the
+/// user's own (sccache) wins.
 pub fn environment(
     config: &crate::config::StoreConfig,
+    pool: &crate::config::PoolConfig,
+    state_dir: Option<&Path>,
     cwd: &Path,
 ) -> Vec<(&'static str, OsString)> {
-    if !config.shared_crates {
+    let link_slots = pool.link_slots.zip(state_dir);
+    if !config.shared_crates && link_slots.is_none() {
         return Vec::new();
     }
     let set = |name: &str| std::env::var_os(name).is_some_and(|value| !value.is_empty());
@@ -199,15 +210,19 @@ pub fn environment(
     if configured {
         return Vec::new();
     }
-    let mut variables = vec![
-        ("RUSTC_WRAPPER", program.into_os_string()),
-        (VAR, OsString::from("1")),
-    ];
-    if config.shared_scripts {
-        variables.push((crate::scripts::VAR, OsString::from("1")));
+    let mut variables = vec![("RUSTC_WRAPPER", program.into_os_string())];
+    if config.shared_crates {
+        variables.push((VAR, OsString::from("1")));
+        if config.shared_scripts {
+            variables.push((crate::scripts::VAR, OsString::from("1")));
+        }
+        if config.shared_members {
+            variables.push((MEMBERS_VAR, OsString::from("1")));
+        }
     }
-    if config.shared_members {
-        variables.push((MEMBERS_VAR, OsString::from("1")));
+    if let Some((slots, state)) = link_slots {
+        variables.push((LINK_SLOTS_VAR, OsString::from(slots.get().to_string())));
+        variables.push((LINK_DIR_VAR, state.join("link-slots").into_os_string()));
     }
     variables
 }
@@ -317,15 +332,86 @@ fn links(path: &Path) -> Option<u64> {
 }
 
 /// Runs the compiler `args[1]` with `args[2..]`, from the shared crates
-/// when it can; exits with its status.
+/// when it can and under `[pool] link_slots` for heavy links; exits with
+/// its status.
 pub fn main(args: Vec<OsString>) -> ! {
     let rustc = PathBuf::from(&args[1]);
     let rest: Vec<OsString> = args[2..].to_vec();
-    let code = match Compilation::of(&rest) {
-        Some(compilation) => compilation.run(&rustc, &rest),
-        None => plain(&rustc, &rest),
+    let _link_slot = is_heavy_link(&rest).then(acquire_link_slot).flatten();
+    let shared = std::env::var_os(VAR).is_some_and(|value| value == "1");
+    let code = if shared {
+        match Compilation::of(&rest) {
+            Some(compilation) => compilation.run(&rustc, &rest),
+            None => plain(&rustc, &rest),
+        }
+    } else {
+        plain(&rustc, &rest)
     };
     std::process::exit(code)
+}
+
+/// Whether `args` invoke the system linker for a heavy artifact (an
+/// executable, test harness, dylib, cdylib or proc-macro) rather than a
+/// check or rlib-only compilation.
+fn is_heavy_link(args: &[OsString]) -> bool {
+    let text: Vec<&str> = args.iter().filter_map(|arg| arg.to_str()).collect();
+    let emits_link = text
+        .iter()
+        .enumerate()
+        .find_map(|(at, arg)| {
+            arg.strip_prefix("--emit=").or_else(|| {
+                (*arg == "--emit")
+                    .then(|| text.get(at + 1).copied())
+                    .flatten()
+            })
+        })
+        .is_none_or(|kinds| {
+            kinds
+                .split(',')
+                .any(|emitted| emitted.split('=').next() == Some("link"))
+        });
+    if !emits_link {
+        return false;
+    }
+    if text.contains(&"--test") {
+        return true;
+    }
+    text.windows(2).any(|pair| {
+        pair[0] == "--crate-type" && matches!(pair[1], "bin" | "dylib" | "cdylib" | "proc-macro")
+    })
+}
+
+/// Acquires one of `HELI_LINK_SLOTS` OS file locks in `HELI_LINK_DIR`,
+/// waiting until one is free; the OS releases the lock automatically when
+/// this process exits or is killed.
+fn acquire_link_slot() -> Option<File> {
+    let slots: u32 = std::env::var(LINK_SLOTS_VAR).ok()?.parse().ok()?;
+    if slots == 0 {
+        return None;
+    }
+    let dir = PathBuf::from(std::env::var_os(LINK_DIR_VAR)?);
+    fs::create_dir_all(&dir).ok()?;
+    let start = (std::process::id() as u32) % slots;
+    loop {
+        for offset in 0..slots {
+            let slot = (start + offset) % slots;
+            let path = dir.join(format!("slot-{slot}.lock"));
+            let Ok(file) = File::options()
+                .create(true)
+                .truncate(false)
+                .write(true)
+                .open(&path)
+            else {
+                return None;
+            };
+            match file.try_lock() {
+                Ok(()) => return Some(file),
+                Err(fs::TryLockError::WouldBlock) => {}
+                Err(fs::TryLockError::Error(_)) => return None,
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
 }
 
 /// Runs the compiler as cargo asked; its exit code. Unlinks any existing
@@ -540,11 +626,11 @@ impl Compilation {
     /// The key of the compilation `args` with `rustc`, when it can be told.
     fn key(&self, rustc: &Path, args: &[OsString]) -> Option<String> {
         let version = rustc_version(&self.crates, rustc)?;
-        let mut hasher = Sha256::new();
+        let mut hasher = blake3::Hasher::new();
         let mut field = |name: &str, value: &[u8]| {
-            hasher.update((name.len() as u64).to_le_bytes());
+            hasher.update(&(name.len() as u64).to_le_bytes());
             hasher.update(name.as_bytes());
-            hasher.update((value.len() as u64).to_le_bytes());
+            hasher.update(&(value.len() as u64).to_le_bytes());
             hasher.update(value);
         };
         field("schema", &SCHEMA.to_le_bytes());
@@ -590,7 +676,7 @@ impl Compilation {
         for (name, value) in vars {
             field(&name, self.placeheld(&value).as_bytes());
         }
-        Some(hex(&hasher.finalize()))
+        Some(hasher.finalize().to_hex().to_string())
     }
 
     /// `text` with the build directory replaced by its placeholder, and
@@ -1122,12 +1208,12 @@ fn tree(dir: &Path) -> Vec<(String, String)> {
     files
 }
 
-/// The SHA-256 of the file at `path`, in hex.
+/// The BLAKE3 digest of the file at `path`, in hex.
 pub(crate) fn digest_of(path: &Path) -> Option<String> {
     let mut file = File::open(path).ok()?;
-    let mut hasher = Sha256::new();
+    let mut hasher = blake3::Hasher::new();
     std::io::copy(&mut file, &mut hasher).ok()?;
-    Some(hex(&hasher.finalize()))
+    Some(hasher.finalize().to_hex().to_string())
 }
 
 pub(crate) fn hex(bytes: &[u8]) -> String {
@@ -1291,11 +1377,15 @@ fn rustc_version_cache_path(crates: &Path, rustc: &Path) -> Option<PathBuf> {
         .duration_since(std::time::UNIX_EPOCH)
         .ok()?
         .as_nanos();
-    let mut hasher = Sha256::new();
+    let mut hasher = blake3::Hasher::new();
     hasher.update(canonical.as_os_str().as_encoded_bytes());
-    hasher.update(meta.len().to_le_bytes());
-    hasher.update(mtime.to_le_bytes());
-    Some(crates.join(".rustc-vV").join(hex(&hasher.finalize())))
+    hasher.update(&meta.len().to_le_bytes());
+    hasher.update(&mtime.to_le_bytes());
+    Some(
+        crates
+            .join(".rustc-vV")
+            .join(hasher.finalize().to_hex().as_str()),
+    )
 }
 
 /// Writes `bytes` to `to` via a sibling temporary file and rename.
@@ -1847,5 +1937,27 @@ mod tests {
         assert!(cache_file.is_file(), "version cache file should be written");
         let second = rustc_version(&crates, &rustc).expect("cached rustc -vV");
         assert_eq!(first, second);
+    }
+
+    #[test]
+    fn is_heavy_link_distinguishes_binaries_and_tests_from_checks_and_rlibs() {
+        let args = |items: &[&str]| items.iter().map(OsString::from).collect::<Vec<_>>();
+        assert!(is_heavy_link(&args(&[
+            "--crate-type",
+            "bin",
+            "--emit=dep-info,link"
+        ])));
+        assert!(is_heavy_link(&args(&["--test", "--emit=dep-info,link"])));
+        assert!(is_heavy_link(&args(&["--crate-type", "proc-macro"])));
+        assert!(!is_heavy_link(&args(&[
+            "--crate-type",
+            "lib",
+            "--emit=dep-info,metadata,link"
+        ])));
+        assert!(!is_heavy_link(&args(&[
+            "--crate-type",
+            "bin",
+            "--emit=dep-info,metadata"
+        ])));
     }
 }

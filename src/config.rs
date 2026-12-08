@@ -109,6 +109,9 @@ pub struct ClientConfig {
     /// placement under the floor (`crate::store::placement`); the default
     /// when it does not parse, since the store is the daemon's to report on.
     pub store: StoreConfig,
+    /// `[pool]`, for client-side link-slot limiting (`link_slots`); the
+    /// default when it does not parse.
+    pub pool: PoolConfig,
 }
 
 impl ClientConfig {
@@ -141,6 +144,11 @@ impl ClientConfig {
             profiles,
             store: value
                 .get("store")
+                .cloned()
+                .and_then(|value| value.try_into().ok())
+                .unwrap_or_default(),
+            pool: value
+                .get("pool")
                 .cloned()
                 .and_then(|value| value.try_into().ok())
                 .unwrap_or_default(),
@@ -232,6 +240,9 @@ impl StoreConfig {
 pub struct PoolConfig {
     /// N, the pool's slots.
     pub slots: Option<NonZeroU32>,
+    /// Maximum concurrent heavy linker invocations (`bin`, `test`, `dylib`,
+    /// `cdylib`, `proc-macro`) across all runs on this host; default none.
+    pub link_slots: Option<NonZeroU32>,
 }
 
 /// `[log]`: how much of the run log the daemon keeps (`crate::runlog`).

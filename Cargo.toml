@@ -1,6 +1,6 @@
 [package]
 name = "cargo-heli"
-version = "0.0.10"
+version = "0.0.11"
 edition = "2024"
 rust-version = "1.99"
 description = "Host-level scheduling for cargo on machines shared by many agents"
@@ -23,6 +23,7 @@ pkg-url = "{ repo }/releases/download/v{ version }/{ name }-{ target }.zip"
 pkg-fmt = "zip"
 
 [dependencies]
+blake3 = "1.8"
 clap = { version = "4.6", features = ["derive"] }
 regex = "1.12"
 # Cargo's `{workspace-path-hash}`, to tell whose a build directory is.
