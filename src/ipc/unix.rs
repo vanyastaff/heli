@@ -65,6 +65,12 @@ impl Stream {
         self.1 = deadline;
         Ok(())
     }
+
+    /// Unused on Unix: `cargo` execs external subcommands in place, so no
+    /// outer `cargo` wrapper stays alive holding a FIFO descriptor.
+    pub fn peer_pid(&self) -> Option<u32> {
+        None
+    }
     /// Whether the other side still has the connection open; asks without
     /// reading or blocking.
     pub fn connected(&self) -> bool {

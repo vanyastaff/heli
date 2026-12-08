@@ -192,9 +192,10 @@ impl Jobserver {
         Ok(given)
     }
 
-    /// Whether a process other than this one has the semaphore open: it has
-    /// more handles than the daemon's one.
-    pub fn held_by_others(&self) -> io::Result<bool> {
+    /// Whether a process other than this one (and `ignored_handles` known
+    /// outer `cargo.exe heli` wrapper processes that only wait on their
+    /// `cargo-heli` child) has the semaphore open.
+    pub fn held_by_others(&self, ignored_handles: u32) -> io::Result<bool> {
         let mut information = PublicObjectBasicInformation::default();
         // SAFETY: a handle, and a buffer of the size given.
         let status = unsafe {
@@ -212,7 +213,7 @@ impl Jobserver {
                 status as u32
             )));
         }
-        Ok(information.handle_count > 1)
+        Ok(information.handle_count > 1u32.saturating_add(ignored_handles))
     }
 
     /// A waiter that takes slots as the processes on this semaphore do:
@@ -373,4 +374,75 @@ fn query(semaphore: &OwnedHandle) -> io::Result<SemaphoreBasicInformation> {
         )));
     }
     Ok(information)
+}
+
+/// If `client_pid` was spawned by `cargo.exe` (as happens for `cargo heli …`
+/// on Windows, where `cargo.exe` stays alive holding 1 handle to the host
+/// pool semaphore until `cargo-heli.exe` exits), returns that `cargo.exe`
+/// parent's PID.
+pub fn cargo_wrapper_pid(client_pid: u32) -> Option<u32> {
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
+        TH32CS_SNAPPROCESS,
+    };
+
+    // SAFETY: standard ToolHelp process snapshot.
+    let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+    if snapshot == INVALID_HANDLE_VALUE {
+        return None;
+    }
+    struct Snapshot(HANDLE);
+    impl Drop for Snapshot {
+        fn drop(&mut self) {
+            unsafe { CloseHandle(self.0) };
+        }
+    }
+    let _guard = Snapshot(snapshot);
+
+    let mut entry: PROCESSENTRY32W = unsafe { std::mem::zeroed() };
+    entry.dwSize = size_of::<PROCESSENTRY32W>() as u32;
+    let mut parent_of_client = None;
+    let mut cargo_pids = Vec::new();
+    // SAFETY: `entry.dwSize` is initialized; snapshot handle is valid.
+    if unsafe { Process32FirstW(snapshot, &mut entry) } != 0 {
+        loop {
+            if entry.th32ProcessID == client_pid {
+                parent_of_client = Some(entry.th32ParentProcessID);
+            }
+            let len = entry
+                .szExeFile
+                .iter()
+                .position(|&c| c == 0)
+                .unwrap_or(entry.szExeFile.len());
+            if let Ok(name) = String::from_utf16(&entry.szExeFile[..len])
+                && name.eq_ignore_ascii_case("cargo.exe")
+            {
+                cargo_pids.push(entry.th32ProcessID);
+            }
+            if unsafe { Process32NextW(snapshot, &mut entry) } == 0 {
+                break;
+            }
+        }
+    }
+    let parent = parent_of_client?;
+    cargo_pids.contains(&parent).then_some(parent)
+}
+
+/// Whether process `pid` is still running.
+pub fn is_process_alive(pid: u32) -> bool {
+    use windows_sys::Win32::Foundation::{CloseHandle, STILL_ACTIVE};
+    use windows_sys::Win32::System::Threading::{
+        GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+
+    // SAFETY: query-only open of a process by PID; handle closed before return.
+    let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    if handle.is_null() {
+        return false;
+    }
+    let mut code = 0u32;
+    let ok = unsafe { GetExitCodeProcess(handle, &mut code) };
+    unsafe { CloseHandle(handle) };
+    ok != 0 && code == STILL_ACTIVE as u32
 }

@@ -269,10 +269,14 @@ impl Pool {
         self.jobserver.disown()
     }
 
-    /// Whether a process other than this one may hold the pool open, and so
-    /// may hold slots it will give back. Where it cannot be known, it may.
-    pub fn held_by_others(&self) -> bool {
-        self.jobserver.held_by_others().unwrap_or(true)
+    /// Whether a process other than this one (and `ignored_handles` known
+    /// outer `cargo.exe heli` wrapper processes on Windows) may hold the pool
+    /// open, and so may hold slots it will give back. Where it cannot be
+    /// known, it may.
+    pub fn held_by_others(&self, ignored_handles: u32) -> bool {
+        self.jobserver
+            .held_by_others(ignored_handles)
+            .unwrap_or(true)
     }
 
     fn withheld(&self) -> MutexGuard<'_, u32> {
@@ -365,6 +369,31 @@ impl Drop for RunPool {
     fn drop(&mut self) {
         self.jobserver.remove();
     }
+}
+
+/// On Windows, returns the parent `cargo.exe` PID when `client_pid` was
+/// invoked as `cargo heli …` (so that `cargo.exe` holds 1 idle handle to the
+/// host pool semaphore while waiting on `cargo-heli.exe`).
+#[cfg(windows)]
+pub fn cargo_wrapper_pid(client_pid: u32) -> Option<u32> {
+    platform::cargo_wrapper_pid(client_pid)
+}
+
+#[cfg(not(windows))]
+pub fn cargo_wrapper_pid(_client_pid: u32) -> Option<u32> {
+    None
+}
+
+/// Whether process `pid` is still running (used on Windows to count live
+/// `cargo.exe heli` wrapper handles).
+#[cfg(windows)]
+pub fn is_process_alive(pid: u32) -> bool {
+    platform::is_process_alive(pid)
+}
+
+#[cfg(not(windows))]
+pub fn is_process_alive(_pid: u32) -> bool {
+    false
 }
 
 /// Whether `name` can travel in `CARGO_MAKEFLAGS`: the jobserver protocol

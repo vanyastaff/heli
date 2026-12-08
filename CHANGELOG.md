@@ -1,5 +1,24 @@
 # Changelog
 
+## 0.0.9
+
+After upgrading, run `cargo heli restart` (or `cargo heli self-upgrade`,
+which replaces the daemon itself): the host-pool wrapper-handle accounting
+fix is the daemon's.
+
+### Fixed
+
+- **Windows: `cargo heli …` wrapper processes no longer block host-pool
+  top-up** (#148). On Windows, invoking `cargo heli …` keeps the outer
+  `cargo.exe` alive until `cargo-heli.exe` exits, and that `cargo.exe`
+  holds one idle handle to the host pool semaphore from `CARGO_MAKEFLAGS`
+  without ever taking a slot. That handle kept `NtQueryObject`'s handle
+  count above 1 while any `cargo heli …` command was running, preventing
+  the bounded top-up from recovering slots lost to killed external
+  processes. The daemon now tracks live `cargo.exe` parent PIDs of active
+  `cargo heli` clients and excludes their idle handles from the host-pool
+  holder count (docs/host-pool.md).
+
 ## 0.0.8
 
 After upgrading, run `cargo heli restart` (or `cargo heli self-upgrade`,

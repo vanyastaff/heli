@@ -78,7 +78,7 @@ dependencies = [
 
 [[package]]
 name = "cargo-heli"
-version = "0.0.8"
+version = "0.0.9"
 dependencies = [
  "clap",
  "junction",

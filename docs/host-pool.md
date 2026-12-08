@@ -304,7 +304,10 @@ nextest's `-E`), short `-p` lists, and `--priority background` for sweeps.
     slots the top-up then replaced (a stress test of killed cargos on a
     macOS runner held 6 slots of 3 at once).
     - Who holds the pool: on Windows, the semaphore's handle count
-      (`NtQueryObject`) above the daemon's one; on Linux, a descriptor of
+      (`NtQueryObject`) above the daemon's one plus the live outer
+      `cargo.exe` wrapper processes of active `cargo heli …` clients (which
+      hold an idle handle from `CARGO_MAKEFLAGS` while waiting on
+      `cargo-heli.exe`, #148); on Linux, a descriptor of
       the FIFO under `/proc/<pid>/fd` of the user's processes; on macOS, the
       same through `proc_pidinfo`.
     - Windows: `NtQuerySemaphore` for the count, then `ReleaseSemaphore`.

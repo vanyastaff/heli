@@ -93,8 +93,11 @@ impl Governor {
 
     /// Governs `pool` until the daemon exits or hands over (`handed_over`),
     /// recording what it does in `events`, and its errors in `log`. `lent`
-    /// tells the slots lent to run pools (Σ lent), and `direct_runs` whether
-    /// any open run draws directly from the host pool.
+    /// tells the slots lent to run pools (Σ lent), `direct_runs` whether
+    /// any open run draws directly from the host pool, and
+    /// `ignored_handles` how many host-pool handles belong to idle outer
+    /// `cargo.exe heli` wrappers on Windows.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn run(
         &self,
         pool: &Pool,
@@ -102,6 +105,7 @@ impl Governor {
         log: &Log,
         lent: impl Fn() -> u32,
         direct_runs: impl Fn() -> bool,
+        ignored_handles: impl Fn() -> u32,
         handed_over: &std::sync::atomic::AtomicBool,
     ) -> ! {
         let started = Instant::now();
@@ -131,11 +135,12 @@ impl Governor {
                 if let Ok(sample) = &sample {
                     self.govern(sample, pool, events, log);
                 }
-                quiet_since = quiet(pool, &direct_runs).then(|| quiet_since.unwrap_or(now));
+                quiet_since =
+                    quiet(pool, &direct_runs, &ignored_handles).then(|| quiet_since.unwrap_or(now));
                 if quiet_since.is_some_and(|since| now.saturating_sub(since) >= QUIET) {
                     // Quiet again once the free slots are counted: a cargo
                     // that started since the look above may have taken some.
-                    match pool.top_up(&lent, || quiet(pool, &direct_runs)) {
+                    match pool.top_up(&lent, || quiet(pool, &direct_runs, &ignored_handles)) {
                         Ok(Some(top_up)) => events.record("top-up", adjustment(top_up)),
                         Ok(None) => {}
                         Err(error) => log.write(&format!("cannot top the pool up: {error}")),
@@ -220,8 +225,8 @@ impl Governor {
 /// the host pool open. Any live holder, not only a recognized cargo or
 /// compiler, may still return a slot; a command guardian also holds the
 /// host pool for an arbitrary exec whose daemon died.
-fn quiet(pool: &Pool, direct_runs: &impl Fn() -> bool) -> bool {
-    !direct_runs() && !pool.held_by_others()
+fn quiet(pool: &Pool, direct_runs: &impl Fn() -> bool, ignored_handles: &impl Fn() -> u32) -> bool {
+    !direct_runs() && !pool.held_by_others(ignored_handles())
 }
 
 /// An adjustment of the pool, as the event log has it.

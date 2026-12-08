@@ -194,6 +194,7 @@ pub fn main() -> ! {
         retiring_dir: locations.retiring_dir(),
         handing_over: AtomicBool::new(false),
         handed_over,
+        wrappers: Mutex::new(std::collections::BTreeMap::new()),
     });
     {
         let daemon = Arc::clone(&daemon);
@@ -203,6 +204,10 @@ pub fn main() -> ! {
             move || broker.lent()
         };
         let direct_runs = move || broker.has_direct_runs();
+        let ignored_handles = {
+            let daemon = Arc::clone(&daemon);
+            move || daemon.live_wrapper_handles()
+        };
         std::thread::spawn(move || {
             daemon.governor.run(
                 &daemon.pool,
@@ -210,6 +215,7 @@ pub fn main() -> ! {
                 &daemon.log,
                 lent,
                 direct_runs,
+                ignored_handles,
                 &daemon.handed_over,
             )
         });
@@ -425,6 +431,32 @@ struct Daemon {
     handing_over: AtomicBool,
     /// Handed over: the governor and the accountant stop.
     handed_over: Arc<AtomicBool>,
+    /// On Windows, parent `cargo.exe` PIDs of active `cargo heli …` clients
+    /// that opened the host pool semaphore before spawning `cargo-heli.exe`
+    /// and now only wait on it (mapping PID -> active client count).
+    wrappers: Mutex<std::collections::BTreeMap<u32, usize>>,
+}
+
+/// Drops a tracked `cargo.exe` wrapper PID when its client connection ends.
+struct WrapperGuard<'a> {
+    daemon: &'a Daemon,
+    pid: u32,
+}
+
+impl Drop for WrapperGuard<'_> {
+    fn drop(&mut self) {
+        let mut wrappers = self
+            .daemon
+            .wrappers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(count) = wrappers.get_mut(&self.pid) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                wrappers.remove(&self.pid);
+            }
+        }
+    }
 }
 
 /// Whether the daemon still takes runs, and how many it is serving.
@@ -604,7 +636,41 @@ impl Daemon {
     /// Executes `request` for the client on `stream`, or attaches the
     /// client to the same run in flight (single-flight, for a verify or
     /// test run: the same key, from any worktree).
+    /// On Windows, tracks the parent `cargo.exe` PID of a `cargo heli …`
+    /// client whose environment had `CARGO` and this daemon's host-pool
+    /// `CARGO_MAKEFLAGS`: that `cargo.exe` holds 1 idle handle to the host
+    /// pool semaphore while waiting for `cargo-heli.exe` to exit (#148).
+    fn track_wrapper(&self, stream: &Stream, request: &RunRequest) -> Option<WrapperGuard<'_>> {
+        if request.var("CARGO").is_none()
+            || request.var(execute::MAKEFLAGS_VAR) != Some(self.pool.makeflags().as_os_str())
+        {
+            return None;
+        }
+        let pid = stream.peer_pid().and_then(crate::pool::cargo_wrapper_pid)?;
+        let mut wrappers = self.wrappers.lock().unwrap_or_else(PoisonError::into_inner);
+        *wrappers.entry(pid).or_insert(0) += 1;
+        Some(WrapperGuard { daemon: self, pid })
+    }
+
+    /// How many distinct live `cargo.exe heli` wrapper processes currently
+    /// hold an idle handle to the host pool semaphore.
+    fn live_wrapper_handles(&self) -> u32 {
+        let pids: Vec<u32> = self
+            .wrappers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .keys()
+            .copied()
+            .collect();
+        let alive = pids
+            .into_iter()
+            .filter(|&pid| crate::pool::is_process_alive(pid))
+            .count();
+        u32::try_from(alive).unwrap_or(u32::MAX)
+    }
+
     fn run(&self, mut stream: Stream, request: RunRequest) {
+        let _wrapper = self.track_wrapper(&stream, &request);
         let (serving, retiring) = self.serving();
         if (request.dependency_epoch.is_some()
             || matches!(

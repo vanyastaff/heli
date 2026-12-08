@@ -26,9 +26,9 @@ use windows_sys::Win32::Storage::FileSystem::{
     SECURITY_IDENTIFICATION, SECURITY_SQOS_PRESENT,
 };
 use windows_sys::Win32::System::Pipes::{
-    ConnectNamedPipe, CreateNamedPipeW, PIPE_NOWAIT, PIPE_READMODE_BYTE,
-    PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES, PIPE_WAIT, PeekNamedPipe,
-    SetNamedPipeHandleState, WaitNamedPipeW,
+    ConnectNamedPipe, CreateNamedPipeW, GetNamedPipeClientProcessId, PIPE_NOWAIT,
+    PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES,
+    PIPE_WAIT, PeekNamedPipe, SetNamedPipeHandleState, WaitNamedPipeW,
 };
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
@@ -108,6 +108,14 @@ impl Stream {
     pub fn set_deadline(&mut self, deadline: Option<Instant>) -> io::Result<()> {
         self.1 = deadline;
         Ok(())
+    }
+
+    /// The process id of the connected client, if the OS reports it.
+    pub fn peer_pid(&self) -> Option<u32> {
+        let mut pid = 0u32;
+        // SAFETY: valid pipe handle and valid out-pointer.
+        let ok = unsafe { GetNamedPipeClientProcessId(self.0.as_raw_handle(), &mut pid) };
+        (ok != 0 && pid != 0).then_some(pid)
     }
     /// Whether the other side still has the connection open; asks without
     /// reading or blocking.

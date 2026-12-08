@@ -225,7 +225,7 @@ impl Jobserver {
     /// Whether a process other than this one has the FIFO open: one of the
     /// user's processes has a descriptor of it under `/proc/<pid>/fd`.
     #[cfg(target_os = "linux")]
-    pub fn held_by_others(&self) -> io::Result<bool> {
+    pub fn held_by_others(&self, _ignored_handles: u32) -> io::Result<bool> {
         let fifo = self.fifo.metadata()?;
         let me = std::process::id();
         let user = rustix::process::geteuid().as_raw();
@@ -259,7 +259,7 @@ impl Jobserver {
     /// processes this user may inspect has a descriptor of it
     /// (`proc_pidinfo`, `proc_pidfdinfo`).
     #[cfg(target_os = "macos")]
-    pub fn held_by_others(&self) -> io::Result<bool> {
+    pub fn held_by_others(&self, _ignored_handles: u32) -> io::Result<bool> {
         use std::ffi::c_int;
 
         /// `struct proc_fileinfo` (sys/proc_info.h).
@@ -355,7 +355,7 @@ impl Jobserver {
     /// Whether a process other than this one has the FIFO open: not known
     /// here.
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-    pub fn held_by_others(&self) -> io::Result<bool> {
+    pub fn held_by_others(&self, _ignored_handles: u32) -> io::Result<bool> {
         Err(io::Error::new(
             io::ErrorKind::Unsupported,
             "cannot tell who holds a FIFO here",
