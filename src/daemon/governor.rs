@@ -36,7 +36,6 @@ use crate::{config, memory, status};
 
 use super::Log;
 use super::events::Events;
-use super::registry::Registry;
 
 /// How often the governor looks.
 const TICK: Duration = Duration::from_millis(100);
@@ -93,15 +92,16 @@ impl Governor {
     }
 
     /// Governs `pool` until the daemon exits or hands over (`handed_over`),
-    /// recording what it does in `events`, and its errors in `log`. `registry` holds the heli runs in
-    /// flight, and `lent` tells the slots lent to their run pools (Σ lent).
+    /// recording what it does in `events`, and its errors in `log`. `lent`
+    /// tells the slots lent to run pools (Σ lent), and `direct_runs` whether
+    /// any open run draws directly from the host pool.
     pub(super) fn run(
         &self,
         pool: &Pool,
-        registry: &Registry,
         events: &Events,
         log: &Log,
         lent: impl Fn() -> u32,
+        direct_runs: impl Fn() -> bool,
         handed_over: &std::sync::atomic::AtomicBool,
     ) -> ! {
         let started = Instant::now();
@@ -131,11 +131,11 @@ impl Governor {
                 if let Ok(sample) = &sample {
                     self.govern(sample, pool, events, log);
                 }
-                quiet_since = quiet(pool, registry).then(|| quiet_since.unwrap_or(now));
+                quiet_since = quiet(pool, &direct_runs).then(|| quiet_since.unwrap_or(now));
                 if quiet_since.is_some_and(|since| now.saturating_sub(since) >= QUIET) {
                     // Quiet again once the free slots are counted: a cargo
                     // that started since the look above may have taken some.
-                    match pool.top_up(&lent, || quiet(pool, registry)) {
+                    match pool.top_up(&lent, || quiet(pool, &direct_runs)) {
                         Ok(Some(top_up)) => events.record("top-up", adjustment(top_up)),
                         Ok(None) => {}
                         Err(error) => log.write(&format!("cannot top the pool up: {error}")),
@@ -214,12 +214,14 @@ impl Governor {
     }
 }
 
-/// Whether the pool is quiet now: no heli run is in flight and no other
-/// process holds the pool open. Any live holder, not only a recognized cargo
-/// or compiler, may still return a slot; a command guardian also holds the
-/// pool for an arbitrary exec whose daemon died.
-fn quiet(pool: &Pool, registry: &Registry) -> bool {
-    !registry.busy() && !pool.held_by_others()
+/// Whether the host pool is quiet now: no heli run draws directly from it
+/// (runs with their own run pool draw only through the broker, whose loans
+/// `Σ lent` already leaves out of the target) and no other process holds
+/// the host pool open. Any live holder, not only a recognized cargo or
+/// compiler, may still return a slot; a command guardian also holds the
+/// host pool for an arbitrary exec whose daemon died.
+fn quiet(pool: &Pool, direct_runs: &impl Fn() -> bool) -> bool {
+    !direct_runs() && !pool.held_by_others()
 }
 
 /// An adjustment of the pool, as the event log has it.

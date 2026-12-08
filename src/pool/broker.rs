@@ -105,6 +105,9 @@ pub struct Broker {
     report: Box<dyn Fn(&Spell) + Send + Sync>,
     /// The slots taken out of the host pool: every run's holdings.
     lent: AtomicU32,
+    /// Open runs that could not get a run pool of their own and draw from
+    /// the host pool directly.
+    direct_runs: AtomicU32,
     state: Mutex<State>,
     /// Signalled whenever the broker has moved slots, or a run came.
     changed: Condvar,
@@ -239,6 +242,7 @@ impl Broker {
             host,
             report,
             lent: AtomicU32::new(0),
+            direct_runs: AtomicU32::new(0),
             state: Mutex::new(State::default()),
             changed: Condvar::new(),
         });
@@ -259,6 +263,9 @@ impl Broker {
             Err(error) => (None, self.host.makeflags(), Some(error)),
         };
         let mut state = self.lock();
+        if pool.is_none() {
+            self.direct_runs.fetch_add(1, Ordering::SeqCst);
+        }
         state.runs.insert(id, Run::new(pool, priority));
         self.balance(&mut state);
         drop(state);
@@ -271,6 +278,9 @@ impl Broker {
     pub fn close(self: &Arc<Self>, id: RunId) -> Option<Loans> {
         let mut state = self.lock();
         let run = state.runs.remove(&id)?;
+        if run.pool.is_none() {
+            self.direct_runs.fetch_sub(1, Ordering::SeqCst);
+        }
         for _ in 0..run.holdings() {
             self.give_host();
         }
@@ -440,6 +450,13 @@ impl Broker {
     /// top-up").
     pub fn lent(&self) -> u32 {
         self.lent.load(Ordering::SeqCst)
+    }
+
+    /// Whether any open run draws directly from the host pool (because its
+    /// own run pool could not be created). Runs with a run pool draw only
+    /// through the broker, whose loans [`Broker::lent`] already tracks.
+    pub fn has_direct_runs(&self) -> bool {
+        self.direct_runs.load(Ordering::SeqCst) > 0
     }
 
     /// Balances the pools every [`TICK`] while there are runs.

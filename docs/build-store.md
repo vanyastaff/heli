@@ -1170,9 +1170,14 @@ the budget, `status` and `gc` list it as `home` with its worktree, and the
 ladder retires the home of a removed worktree (tier 2, once unclaimed for
 `orphan_hours`), one of no known worktree (tier 2, once idle that long) and
 one of a live worktree idle for `dir_hours` (tier 5), never one a cargo
-builds with ([eviction](#eviction)). Nothing else bounds what the profile
-takes; a shared read-only `.crate` cache across homes, which would cut it
-several times, is not done.
+builds with ([eviction](#eviction)). Downloaded `.crate` archives are
+shared across isolated homes of the same original Cargo home through hard
+links in `<state>/h/.crate-cache/` (#131): when a new isolated home is
+staged, heli harvests `.crate` files from existing non-busy homes of that
+original home and hard-links them into the staged home's `registry/cache/`
+before atomic publication, keeping `registry/src`, `registry/index`, `git/`
+and Cargo's package-cache locks private to each worktree. Eviction prunes
+cached `.crate` files that no home links anymore after `crate_hours` (24 h).
 
 Acceptance must exercise the public CLI with two actual Git worktrees and
 a localhost registry: delay A's real download and observe B's build-script

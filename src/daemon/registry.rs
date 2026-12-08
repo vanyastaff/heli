@@ -735,14 +735,6 @@ impl Registry {
         exit
     }
 
-    /// Whether any run is in flight.
-    pub fn busy(&self) -> bool {
-        self.lock()
-            .runs
-            .values()
-            .any(|entry| entry.state.in_flight())
-    }
-
     /// Whether run `run` is listed: in flight, or ended unfollowed.
     pub fn lists(&self, run: RunId) -> bool {
         self.lock().runs.contains_key(&run)

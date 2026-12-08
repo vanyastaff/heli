@@ -239,6 +239,8 @@ pub fn main(dry_run: bool, json: bool, superseded: bool, orphans: bool) -> ! {
         .collect();
     if !dry_run {
         evict::execute(&mut pass, now);
+        let crate_age = config.store.crate_hours.unwrap_or(24).saturating_mul(3600);
+        crate::store::home::prune_crate_cache(&locations.state_dir, crate_age);
         let events = Events::configured(&locations, &config);
         for victim in &pass.victims {
             events.record("evict", evict::event(victim));

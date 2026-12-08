@@ -30,13 +30,23 @@
 //! runs again gets a new one, and downloads again. A home counts toward the
 //! budget like any directory, and `status` and `gc` list it as `home`.
 
+use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+
+use sha2::{Digest, Sha256};
 
 pub use crate::dependency_home::MARKER;
 
 /// The directory of the homes, in the state directory.
 pub const BASE: &str = "h";
+
+/// The shared `.crate` archive cache beside isolated homes (#131):
+/// `<state>/h/.crate-cache/<original-home-hash>/<registry>/<crate>.crate`,
+/// hard-linked into each new isolated home's `registry/cache/` before
+/// publication so worktrees share downloaded archives without sharing locks
+/// or extracted sources.
+pub const CRATE_CACHE: &str = ".crate-cache";
 
 /// The lock files cargo holds in its home: `.package-cache-mutate`, shared,
 /// for the whole of a build, and `.package-cache`, exclusively, while it
@@ -64,7 +74,7 @@ pub fn find(state_dir: &Path) -> Vec<PathBuf> {
 }
 
 /// The homes in `base`, in order.
-fn find_in(base: &Path) -> Vec<PathBuf> {
+pub(crate) fn find_in(base: &Path) -> Vec<PathBuf> {
     let mut homes: Vec<PathBuf> = super::subdirs(base)
         .into_iter()
         .filter(|dir| {
@@ -74,6 +84,86 @@ fn find_in(base: &Path) -> Vec<PathBuf> {
         .collect();
     homes.sort();
     homes
+}
+
+/// The shared `.crate` cache directory under `home_base` for homes derived
+/// from `original_home`: `<home_base>/.crate-cache/<32 hex digits>`.
+pub fn crate_cache(home_base: &Path, original_home: &Path) -> PathBuf {
+    let digest = Sha256::digest(original_home.as_os_str().as_encoded_bytes());
+    let key: String = digest
+        .iter()
+        .take(16)
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    home_base.join(CRATE_CACHE).join(key)
+}
+
+/// Removes `.crate` files in `<state>/h/.crate-cache/` that no isolated home
+/// links anymore (`nlink == 1`) and whose modified time is older than
+/// `max_age_secs`, then removes any empty directories left behind.
+pub fn prune_crate_cache(state_dir: &Path, max_age_secs: u64) {
+    let root = base(state_dir).join(CRATE_CACHE);
+    let now = crate::clock::now();
+    let Ok(homes) = fs::read_dir(&root) else {
+        return;
+    };
+    for home_entry in homes.filter_map(Result::ok) {
+        if !home_entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+            continue;
+        }
+        let Ok(registries) = fs::read_dir(home_entry.path()) else {
+            continue;
+        };
+        for registry in registries.filter_map(Result::ok) {
+            if !registry.file_type().is_ok_and(|kind| kind.is_dir()) {
+                continue;
+            }
+            let Ok(files) = fs::read_dir(registry.path()) else {
+                continue;
+            };
+            for file in files.filter_map(Result::ok) {
+                if !file.file_type().is_ok_and(|kind| kind.is_file()) {
+                    continue;
+                }
+                let path = file.path();
+                if path.extension().and_then(|ext| ext.to_str()) != Some("crate") {
+                    continue;
+                }
+                if hard_link_count(&path) != Some(1) {
+                    continue;
+                }
+                let age = file
+                    .metadata()
+                    .and_then(|meta| meta.modified())
+                    .map(|time| now.saturating_sub(crate::clock::unix_seconds(time)))
+                    .unwrap_or(0);
+                if age >= max_age_secs {
+                    let _ = fs::remove_file(&path);
+                }
+            }
+            let _ = fs::remove_dir(registry.path());
+        }
+        let _ = fs::remove_dir(home_entry.path());
+    }
+}
+
+#[cfg(unix)]
+fn hard_link_count(path: &Path) -> Option<u64> {
+    use std::os::unix::fs::MetadataExt;
+    fs::metadata(path).ok().map(|meta| meta.nlink())
+}
+
+#[cfg(windows)]
+fn hard_link_count(path: &Path) -> Option<u64> {
+    use std::os::windows::io::AsRawHandle;
+
+    use windows_sys::Win32::Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
+    };
+    let file = fs::File::open(path).ok()?;
+    let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+    let ok = unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) };
+    (ok != 0).then_some(u64::from(info.nNumberOfLinks))
 }
 
 /// The paths of cargo's [`LOCKS`] in `home`, whether they exist.

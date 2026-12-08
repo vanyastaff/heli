@@ -198,14 +198,18 @@ pub fn main() -> ! {
     {
         let daemon = Arc::clone(&daemon);
         let broker = Arc::clone(&daemon.broker);
-        let lent = move || broker.lent();
+        let lent = {
+            let broker = Arc::clone(&broker);
+            move || broker.lent()
+        };
+        let direct_runs = move || broker.has_direct_runs();
         std::thread::spawn(move || {
             daemon.governor.run(
                 &daemon.pool,
-                &daemon.registry,
                 &daemon.events,
                 &daemon.log,
                 lent,
+                direct_runs,
                 &daemon.handed_over,
             )
         });

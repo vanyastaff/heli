@@ -328,13 +328,58 @@ pub fn main(args: Vec<OsString>) -> ! {
     std::process::exit(code)
 }
 
-/// Runs the compiler as cargo asked; its exit code.
+/// Runs the compiler as cargo asked; its exit code. Unlinks any existing
+/// hard-linked outputs of this crate in `--out-dir` first so the compiler
+/// never overwrites a shared entry in place while another worktree reads it
+/// (#147).
 fn plain(rustc: &Path, args: &[OsString]) -> i32 {
+    unlink_shared_outputs(args);
     match Command::new(rustc).args(args).status() {
         Ok(status) => code(status),
         Err(error) => {
             eprintln!("cargo-heli: cannot run {}: {error}", rustc.display());
             1
+        }
+    }
+}
+
+/// Removes any output of the crate named in `args` in `--out-dir` that has
+/// more than one hard link (or whose link count cannot be read), so an
+/// unwrapped compilation never overwrites a shared `.crates` entry in place.
+fn unlink_shared_outputs(args: &[OsString]) {
+    let Some(text) = args
+        .iter()
+        .map(|arg| arg.to_str())
+        .collect::<Option<Vec<_>>>()
+    else {
+        return;
+    };
+    let value = |flag: &str| {
+        text.iter()
+            .position(|arg| *arg == flag)
+            .and_then(|at| text.get(at + 1).copied())
+    };
+    let Some(out_dir) = value("--out-dir").map(Path::new) else {
+        return;
+    };
+    let Some(crate_name) = value("--crate-name") else {
+        return;
+    };
+    let extra = text
+        .iter()
+        .enumerate()
+        .find_map(|(at, arg)| {
+            let option = arg
+                .strip_prefix("-C")
+                .filter(|rest| !rest.is_empty())
+                .or_else(|| (*arg == "-C").then(|| text.get(at + 1).copied()).flatten())?;
+            option.strip_prefix("extra-filename=")
+        })
+        .unwrap_or_default();
+    for name in matching_outputs(out_dir, crate_name, extra) {
+        let path = out_dir.join(name);
+        if links(&path) != Some(1) {
+            remove(&path);
         }
     }
 }
@@ -588,6 +633,9 @@ impl Compilation {
             return None;
         }
         let files = entry.join("files");
+        if !intact(&files, &meta) {
+            return None;
+        }
         let built = entry_time(&files, &meta.files)?;
         let newer = externs(args)
             .iter()
@@ -606,25 +654,21 @@ impl Compilation {
         }
         for name in &meta.files {
             let to = self.out_dir.join(name);
-            remove(&to);
             if newer || self.check {
                 let time = if newer {
                     std::time::SystemTime::now()
                 } else {
                     built
                 };
-                fs::copy(files.join(name), &to)
-                    .and_then(|_| File::options().write(true).open(&to))
-                    .and_then(|file| file.set_modified(time))
-                    .ok()?;
+                copy_atomic(&files.join(name), &to, Some(time)).ok()?;
             } else {
+                remove(&to);
                 link(&files.join(name), &to).ok()?;
             }
         }
         if let Some((name, text)) = &meta.dep_info {
             let to = self.out_dir.join(name);
-            remove(&to);
-            fs::write(&to, self.placed(text)).ok()?;
+            write_atomic(&to, self.placed(text).as_bytes()).ok()?;
         }
         let mut stderr = std::io::stderr().lock();
         for line in &meta.messages {
@@ -729,10 +773,17 @@ impl Compilation {
                     && Path::new(&name).extension() != Some(OsStr::new("d"))
                 {
                     // cargo starts the dependents on this: the file must be
-                    // there first.
+                    // there first. Check outputs are copied so cargo's mtime
+                    // touch after exit never mutates the shared entry.
+                    let from = files.join(&name);
                     let to = self.out_dir.join(&name);
-                    remove(&to);
-                    if link(&files.join(&name), &to).is_ok() {
+                    let placed = if self.check {
+                        copy_atomic(&from, &to, None)
+                    } else {
+                        remove(&to);
+                        link(&from, &to)
+                    };
+                    if placed.is_ok() {
                         linked.push(name);
                     }
                 }
@@ -762,7 +813,7 @@ impl Compilation {
                 // is copied there: the compilation succeeded.
                 for name in self.outputs(&files) {
                     let to = self.out_dir.join(&name);
-                    if !to.exists() && fs::copy(files.join(&name), &to).is_err() {
+                    if !to.exists() && copy_atomic(&files.join(&name), &to, None).is_err() {
                         let _ = fs::remove_dir_all(&staging);
                         return 1;
                     }
@@ -787,6 +838,7 @@ impl Compilation {
         entry: &Path,
     ) -> std::io::Result<()> {
         let mut names = Vec::new();
+        let mut sizes = Vec::new();
         let mut dep_info = None;
         for name in self.outputs(files) {
             let from = files.join(&name);
@@ -796,16 +848,20 @@ impl Compilation {
                     files.to_string_lossy().as_ref(),
                     self.out_dir.to_string_lossy().as_ref(),
                 );
-                remove(&to);
-                fs::write(&to, &text)?;
+                write_atomic(&to, text.as_bytes())?;
                 fs::remove_file(&from)?;
                 dep_info = Some((name.to_string_lossy().into_owned(), text));
                 continue;
             }
             if !linked.contains(&name) {
-                remove(&to);
-                link(&from, &to)?;
+                if self.check {
+                    copy_atomic(&from, &to, None)?;
+                } else {
+                    remove(&to);
+                    link(&from, &to)?;
+                }
             }
+            sizes.push(fs::metadata(&from)?.len());
             names.push(name.to_string_lossy().into_owned());
         }
         let (env, read) = match &dep_info {
@@ -830,6 +886,7 @@ impl Compilation {
             schema: SCHEMA,
             crate_name: self.crate_name.clone(),
             files: names,
+            sizes,
             dep_info: dep_info.map(|(name, text)| (name, self.placeheld(&text))),
             messages,
             env,
@@ -844,8 +901,18 @@ impl Compilation {
             fs::create_dir_all(parent)?;
         }
         if fs::rename(staging, entry).is_err() {
-            // Another compilation published it first.
-            fs::remove_dir_all(staging)?;
+            // An existing entry here was rejected by `hit()` (stale inputs
+            // or corrupt files) while we hold the per-key lock: move it
+            // aside and replace it.
+            let aside = entry.with_extension(format!("stale-{}", unique_suffix()));
+            if fs::rename(entry, &aside).is_ok() {
+                let _ = fs::remove_dir_all(&aside);
+                if fs::rename(staging, entry).is_err() {
+                    fs::remove_dir_all(staging)?;
+                }
+            } else {
+                fs::remove_dir_all(staging)?;
+            }
         }
         Ok(())
     }
@@ -904,30 +971,35 @@ impl Compilation {
     /// its extra filename (`libtokio-0123abcd.rlib`, `tokio-0123abcd.d`),
     /// or for the crate alone when cargo gave none (`build_script_build.exe`).
     fn outputs(&self, dir: &Path) -> Vec<OsString> {
-        let stem = format!("{}{}", self.crate_name, self.extra);
-        let Ok(entries) = fs::read_dir(dir) else {
-            return Vec::new();
-        };
-        let mut names: Vec<OsString> = entries
-            .filter_map(Result::ok)
-            .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_file()))
-            .map(|entry| entry.file_name())
-            .filter(|name| {
-                // A library has the prefix `lib`, the dep-info has not, and
-                // a crate's own name may start with it (`libc-0123abcd.d`).
-                let name = name.to_string_lossy();
-                [Some(name.as_ref()), name.strip_prefix("lib")]
-                    .into_iter()
-                    .flatten()
-                    .any(|name| {
-                        name.strip_prefix(stem.as_str())
-                            .is_some_and(|rest| rest.is_empty() || rest.starts_with('.'))
-                    })
-            })
-            .collect();
-        names.sort();
-        names
+        matching_outputs(dir, &self.crate_name, &self.extra)
     }
+}
+
+/// The files in `dir` named for `crate_name` and `extra`.
+fn matching_outputs(dir: &Path, crate_name: &str, extra: &str) -> Vec<OsString> {
+    let stem = format!("{crate_name}{extra}");
+    let Ok(entries) = fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut names: Vec<OsString> = entries
+        .filter_map(Result::ok)
+        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_file()))
+        .map(|entry| entry.file_name())
+        .filter(|name| {
+            // A library has the prefix `lib`, the dep-info has not, and
+            // a crate's own name may start with it (`libc-0123abcd.d`).
+            let name = name.to_string_lossy();
+            [Some(name.as_ref()), name.strip_prefix("lib")]
+                .into_iter()
+                .flatten()
+                .any(|name| {
+                    name.strip_prefix(stem.as_str())
+                        .is_some_and(|rest| rest.is_empty() || rest.starts_with('.'))
+                })
+        })
+        .collect();
+    names.sort();
+    names
 }
 
 /// What an entry records.
@@ -937,6 +1009,10 @@ struct Meta {
     crate_name: String,
     /// The files in `files/`, by name.
     files: Vec<String>,
+    /// The byte length of each file in `files`, in order. Empty in entries
+    /// written before this field existed.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    sizes: Vec<u64>,
     /// The dep-info's name and text, placeheld.
     dep_info: Option<(String, String)>,
     /// What the compiler said, a line each, placeheld.
@@ -946,6 +1022,16 @@ struct Meta {
     /// The files it read outside the registry's sources, placeheld, each
     /// with its digest.
     read: Vec<(String, String)>,
+}
+
+/// Whether every file `meta` names exists in `files` with its recorded
+/// length: guards against truncated or missing artifacts before linking.
+fn intact(files: &Path, meta: &Meta) -> bool {
+    let check_sizes = meta.sizes.len() == meta.files.len();
+    meta.files.iter().enumerate().all(|(index, name)| {
+        fs::metadata(files.join(name))
+            .is_ok_and(|stat| stat.is_file() && (!check_sizes || stat.len() == meta.sizes[index]))
+    })
 }
 
 /// The build directory `out_dir` is in: its ancestor `<store>/<2 hex>/<hex>`.
@@ -1098,10 +1184,63 @@ fn remove(path: &Path) {
 }
 
 /// Links `to` to the file `from` (a hard link: one copy on the volume).
-/// A hardlink, or a copy where the volume has none (or the entry is on
-/// another one): sharing saves the space only with links, and works without.
+/// A hardlink, or an atomic copy where the volume has none (or the entry is
+/// on another one): sharing saves the space only with links, and works
+/// without.
 fn link(from: &Path, to: &Path) -> std::io::Result<()> {
-    fs::hard_link(from, to).or_else(|_| fs::copy(from, to).map(|_| ()))
+    fs::hard_link(from, to).or_else(|_| copy_atomic(from, to, None))
+}
+
+/// Copies `from` into `to` via a sibling temporary file and rename so a
+/// concurrent reader never sees a partially written file, optionally setting
+/// its modified time before moving it into place.
+fn copy_atomic(from: &Path, to: &Path, time: Option<std::time::SystemTime>) -> std::io::Result<()> {
+    let tmp = temp_beside(to);
+    let result = fs::copy(from, &tmp).and_then(|_| {
+        if let Some(time) = time {
+            File::options()
+                .write(true)
+                .open(&tmp)
+                .and_then(|file| file.set_modified(time))?;
+        }
+        remove(to);
+        fs::rename(&tmp, to)
+    });
+    if result.is_err() {
+        remove(&tmp);
+    }
+    result
+}
+
+/// Writes `bytes` to `to` via a sibling temporary file and rename.
+fn write_atomic(to: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let tmp = temp_beside(to);
+    let result = fs::write(&tmp, bytes).and_then(|()| {
+        remove(to);
+        fs::rename(&tmp, to)
+    });
+    if result.is_err() {
+        remove(&tmp);
+    }
+    result
+}
+
+/// A unique temporary file path in `to`'s directory.
+fn temp_beside(to: &Path) -> PathBuf {
+    let name = to
+        .file_name()
+        .map_or_else(|| "file".to_owned(), |n| n.to_string_lossy().into_owned());
+    to.with_file_name(format!(".heli-tmp-{}-{name}", unique_suffix()))
+}
+
+fn unique_suffix() -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    format!(
+        "{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    )
 }
 
 /// A make rule's targets and prerequisites, unescaped (`\ ` is a space).
@@ -1541,5 +1680,62 @@ mod tests {
                 OsString::from("build_script_build.pdb"),
             ]
         );
+    }
+
+    #[test]
+    fn unlink_shared_outputs_breaks_hard_links_before_plain_compile() {
+        let dir = crate::test_tmp::tempdir();
+        let entry = dir.path().join("entry");
+        let out = dir.path().join("out");
+        fs::create_dir_all(&entry).unwrap();
+        fs::create_dir_all(&out).unwrap();
+        let cached = entry.join("libfoo-1234.rlib");
+        fs::write(&cached, b"original-bytes").unwrap();
+        let linked = out.join("libfoo-1234.rlib");
+        fs::hard_link(&cached, &linked).unwrap();
+        let other = out.join("libbar-5678.rlib");
+        fs::write(&other, b"untouched").unwrap();
+        assert_eq!(links(&cached), Some(2));
+
+        let args: Vec<OsString> = [
+            "--crate-name",
+            "foo",
+            "-C",
+            "extra-filename=-1234",
+            "--out-dir",
+            out.to_str().unwrap(),
+        ]
+        .into_iter()
+        .map(OsString::from)
+        .collect();
+        unlink_shared_outputs(&args);
+
+        assert!(!linked.exists(), "hard-linked output must be unlinked");
+        assert_eq!(links(&cached), Some(1), "shared entry stays intact");
+        assert_eq!(fs::read(&cached).unwrap(), b"original-bytes");
+        assert!(other.exists(), "unrelated crate output stays");
+    }
+
+    #[test]
+    fn intact_rejects_truncated_entry_file() {
+        let dir = crate::test_tmp::tempdir();
+        let file = dir.path().join("libfoo.rlib");
+        fs::write(&file, b"1234567890").unwrap();
+        let mut meta = Meta {
+            schema: SCHEMA,
+            crate_name: "foo".to_owned(),
+            files: vec!["libfoo.rlib".to_owned()],
+            sizes: vec![10],
+            dep_info: None,
+            messages: Vec::new(),
+            env: Vec::new(),
+            read: Vec::new(),
+        };
+        assert!(intact(dir.path(), &meta));
+        fs::write(&file, b"123").unwrap();
+        assert!(!intact(dir.path(), &meta));
+        // Legacy entries without recorded sizes remain accepted if present.
+        meta.sizes.clear();
+        assert!(intact(dir.path(), &meta));
     }
 }

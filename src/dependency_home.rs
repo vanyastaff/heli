@@ -354,6 +354,10 @@ fn publish_context(
             private_file(&stage.0.join(name), &bytes)?;
         }
     }
+    if epoch.is_none() {
+        harvest_crate_cache(&home_base, original);
+        seed_crate_cache(&home_base, original, &stage.0);
+    }
     if let Err(error) = fs::rename(&stage.0, &home)
         && !home.exists()
     {
@@ -363,6 +367,88 @@ fn publish_context(
     // immutable inputs; validate it without rewriting any active files.
     validate_home(&home, &marker)?;
     Ok(home)
+}
+
+/// Hard-links downloaded `.crate` archives from existing non-busy isolated
+/// homes of `original` into `<home_base>/.crate-cache/<hash>/` (#131).
+/// Never modifies or removes anything in an existing home; best-effort.
+fn harvest_crate_cache(home_base: &Path, original: &Path) {
+    let cache = crate::store::home::crate_cache(home_base, original);
+    for other in crate::store::home::find_in(home_base) {
+        let Ok(Some(marker)) = read_marker(&other) else {
+            continue;
+        };
+        if marker.epoch_path.is_some() || marker.original_home != original {
+            continue;
+        }
+        if crate::store::home::busy(&other) {
+            continue;
+        }
+        let registry_cache = other.join("registry").join("cache");
+        let Ok(registries) = fs::read_dir(&registry_cache) else {
+            continue;
+        };
+        for registry in registries.filter_map(Result::ok) {
+            if !registry.file_type().is_ok_and(|kind| kind.is_dir()) {
+                continue;
+            }
+            let Ok(files) = fs::read_dir(registry.path()) else {
+                continue;
+            };
+            let dst_dir = cache.join(registry.file_name());
+            for file in files.filter_map(Result::ok) {
+                if !file.file_type().is_ok_and(|kind| kind.is_file()) {
+                    continue;
+                }
+                let src = file.path();
+                if src.extension().and_then(|ext| ext.to_str()) != Some("crate") {
+                    continue;
+                }
+                let dst = dst_dir.join(file.file_name());
+                if dst.exists() {
+                    continue;
+                }
+                if fs::create_dir_all(&dst_dir).is_ok() {
+                    let _ = fs::hard_link(&src, &dst);
+                }
+            }
+        }
+    }
+}
+
+/// Hard-links cached `.crate` archives for `original` into `stage`'s
+/// `registry/cache/` before publication (#131). Best-effort: failures never
+/// block home creation, and `registry/src` and package-cache locks remain
+/// private to each worktree.
+fn seed_crate_cache(home_base: &Path, original: &Path, stage: &Path) {
+    let cache = crate::store::home::crate_cache(home_base, original);
+    let Ok(registries) = fs::read_dir(&cache) else {
+        return;
+    };
+    for registry in registries.filter_map(Result::ok) {
+        if !registry.file_type().is_ok_and(|kind| kind.is_dir()) {
+            continue;
+        }
+        let Ok(files) = fs::read_dir(registry.path()) else {
+            continue;
+        };
+        let dst_dir = stage
+            .join("registry")
+            .join("cache")
+            .join(registry.file_name());
+        for file in files.filter_map(Result::ok) {
+            if !file.file_type().is_ok_and(|kind| kind.is_file()) {
+                continue;
+            }
+            let src = file.path();
+            if src.extension().and_then(|ext| ext.to_str()) != Some("crate") {
+                continue;
+            }
+            if fs::create_dir_all(&dst_dir).is_ok() {
+                let _ = fs::hard_link(&src, dst_dir.join(file.file_name()));
+            }
+        }
+    }
 }
 
 fn field(hash: &mut Sha256, bytes: &[u8]) {
@@ -1072,6 +1158,55 @@ mod tests {
         assert_eq!(
             fs::read(home.join("credentials")).unwrap(),
             fs::read(original.join("credentials")).unwrap()
+        );
+    }
+
+    #[test]
+    fn isolated_homes_share_crate_cache_via_hard_links() {
+        let temp = crate::test_tmp::tempdir();
+        let state_dir = temp.path().join("state");
+        let homes = state_dir.join(crate::store::home::BASE);
+        let original = temp.path().join("orig-cargo");
+        let wt_a = temp.path().join("wt-a");
+        let wt_b = temp.path().join("wt-b");
+        fs::create_dir_all(&original).unwrap();
+        fs::create_dir_all(&wt_a).unwrap();
+        fs::create_dir_all(&wt_b).unwrap();
+
+        let home_a = publish_context(&original, &wt_a, None, &homes).unwrap();
+        let reg_dir = home_a
+            .join("registry")
+            .join("cache")
+            .join("index.crates.io-1949cf8c6b5b557f");
+        fs::create_dir_all(&reg_dir).unwrap();
+        let crate_a = reg_dir.join("serde-1.0.210.crate");
+        fs::write(&crate_a, b"fake-crate-archive-bytes").unwrap();
+
+        let home_b = publish_context(&original, &wt_b, None, &homes).unwrap();
+        let crate_b = home_b
+            .join("registry")
+            .join("cache")
+            .join("index.crates.io-1949cf8c6b5b557f")
+            .join("serde-1.0.210.crate");
+        assert!(
+            crate_b.is_file(),
+            "second home should be seeded with .crate"
+        );
+        assert_eq!(fs::read(&crate_b).unwrap(), b"fake-crate-archive-bytes");
+
+        let cached = crate::store::home::crate_cache(&homes, &original)
+            .join("index.crates.io-1949cf8c6b5b557f")
+            .join("serde-1.0.210.crate");
+        assert!(cached.is_file(), "shared .crate-cache should hold the file");
+
+        // Removing both homes leaves the cached file with 1 link, which
+        // pruning reclaims once its age threshold passes.
+        fs::remove_dir_all(&home_a).unwrap();
+        fs::remove_dir_all(&home_b).unwrap();
+        crate::store::home::prune_crate_cache(&state_dir, 0);
+        assert!(
+            !cached.exists(),
+            "unreferenced .crate file should be pruned"
         );
     }
 }

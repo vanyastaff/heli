@@ -285,8 +285,12 @@ nextest's `-E`), short `-p` lists, and `--priority background` for sweeps.
   free slots is `N − withheld − Σ lent`, where Σ lent counts the command and
   test slots held for runs ([runs](runs.md)) too.
   - The daemon raises the free count to the target only at quiescence,
-    observed at its samples for 2 s: no heli run active and no process but
-    the daemon holds the pool open. Any live holder may still return a slot;
+    observed at its samples for 2 s: no heli run draws directly from the
+    host pool and no process but the daemon holds the host pool open. Runs
+    with their own run pool draw only through the broker, whose loans
+    `Σ lent` already leaves out of the target, so slots lost to a killed
+    external holder come back even while managed runs are in flight (#148).
+    Any live holder may still return a slot;
     guessing only cargo and compiler names missed arbitrary jobserver clients
     and surviving execs. A pool nobody else holds can have no slot that will
     come back, whatever runs elsewhere on the machine. The price: any idle

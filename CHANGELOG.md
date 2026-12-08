@@ -1,9 +1,21 @@
 # Changelog
 
-## Unreleased
+## 0.0.8
+
+After upgrading, run `cargo heli restart` (or `cargo heli self-upgrade`,
+which replaces the daemon itself): the host-pool top-up fix is the
+daemon's.
 
 ### Added
 
+- **Shared `.crate` cache across isolated Cargo homes** (`[cargo] home =
+  "isolated"`, #131). Downloaded `.crate` archives are harvested from
+  existing non-busy isolated homes of the same original Cargo home into
+  `<state>/h/.crate-cache/` and hard-linked into each new isolated home's
+  `registry/cache/` before publication. Worktrees share downloaded archives
+  without sharing package-cache locks or extracted `registry/src` trees;
+  `gc` prunes unreferenced cached `.crate` files after `crate_hours` (24 h)
+  (docs/build-store.md#worktree-cargo-homes).
 - **Shared workspace crates** (`[store] shared_members = true`, with
   `shared_crates`; off by default). A workspace's own crates are compiled
   once for every worktree whose sources are the same, all of them, and
@@ -28,6 +40,23 @@
 
 ### Fixed
 
+- **Host-pool slots lost to killed external processes recover while managed
+  runs are in flight** (#148). The bounded top-up waited for `registry` to
+  be empty, so on a busy host where managed runs (each using its own run
+  pool) kept arriving, slots leaked by a killed bare `cargo` or subagent
+  never came back and the pool stayed saturated at `0 free` while every
+  active run held `0 slots`. Quiescence now checks only that no run draws
+  directly from the host pool and no other process holds the host pool
+  open; slots lent to run pools are already accounted for in `Σ lent`
+  (docs/host-pool.md).
+- **Shared crates no longer corrupt hard-linked artifacts under concurrent
+  runs on Windows** (`[store] shared_crates = true`, #147). Unwrapped
+  fallback compilations now unlink hard-linked crate outputs in `--out-dir`
+  before invoking `rustc` so the compiler cannot overwrite a shared entry in
+  place while another worktree reads it; check outputs on a miss are copied
+  atomically instead of hard-linked so Cargo's mtime update never mutates
+  the shared entry; hits verify recorded file lengths before linking; and
+  stale or truncated entries are replaced under the per-key lock.
 - **The build store works with cargo 1.100's build-directory layout.**
   cargo 1.100 keeps a directory per unit (`<profile>/build/<package>/<hash>/`
   with `fingerprint/`, `out/` and `run/`) where it kept `deps/` and

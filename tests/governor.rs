@@ -738,3 +738,55 @@ fn status_shows_memory_and_the_watermarks() {
         );
     }
 }
+
+/// Regression for #148: slots lost to a killed external holder of the host
+/// pool come back after 2 s of host-pool quiescence even while managed heli
+/// runs with their own run pools are in flight.
+#[test]
+fn a_top_up_restores_host_slots_while_run_pool_runs_are_in_flight() {
+    let fixture = Fixture::new("basic");
+    fixture.configure("[pool]\nslots = 3\n");
+    fixture.set_clock(0);
+    fixture.start_daemon();
+    let gate = fixture.path("gate");
+    let run = fixture
+        .heli(["build", "-p", "gated"])
+        .env("GATE", &gate)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("start heli build");
+    fixture.wait_for_status("the gated build to start", |status| {
+        !support::runs(status).is_empty() && status["pool"]["in_use"].as_u64().unwrap_or(0) >= 1
+    });
+    // Leak every remaining free slot from the host pool, as a killed bare
+    // cargo process does.
+    let free = fixture.status()["pool"]["free"].as_u64().unwrap_or(0);
+    assert!(free >= 1, "expected at least one free host slot to leak");
+    let lost = jobserver::Client::open(&fixture.pool());
+    for _ in 0..free {
+        lost.take();
+    }
+    drop(lost);
+    assert_eq!(fixture.status()["pool"]["free"], 0);
+
+    // While the run-pool build is still blocked at its gate, no external
+    // process holds the host pool, so after 2 s the top-up restores the
+    // leaked slots.
+    let mut restored = false;
+    for available in 40_000..40_010 {
+        let status = sample(&fixture, available);
+        if !fixture.events_named("top-up").is_empty() && status["pool"]["free"].as_u64() != Some(0)
+        {
+            restored = true;
+            break;
+        }
+    }
+    std::fs::write(&gate, "").expect("open the gate");
+    assert_success(&run.wait_with_output().expect("wait"), "cargo heli build");
+    assert!(
+        restored,
+        "lost host-pool slots did not recover while a run-pool build was in flight: {}",
+        fixture.status()
+    );
+}
