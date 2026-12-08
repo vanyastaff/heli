@@ -1158,6 +1158,17 @@ impl Daemon {
 
     fn status(&self) -> Status {
         let place = session::here();
+        let pool = self.pool.status();
+        let retiring = retiring::live(&self.retiring_dir);
+        let retiring_slots: u32 = retiring
+            .iter()
+            .flat_map(|daemon| &daemon.runs)
+            .map(|run| run.slots)
+            .sum();
+        let external = pool
+            .in_use
+            .saturating_sub(self.broker.lent())
+            .saturating_sub(retiring_slots);
         Status {
             schema: status::SCHEMA,
             daemon: Some(status::Daemon {
@@ -1173,14 +1184,15 @@ impl Daemon {
                 window_station: place.window_station,
                 desktop: place.desktop,
             }),
-            pool: Some(self.pool.status()),
+            pool: Some(pool),
             saturation: Some(status::Saturation::of(&self.broker.pressure())),
             memory: self.governor.memory(),
             runs: self.runs(),
             disk: Some(self.accounts.disk()),
             last_gc: self.accounts.last_gc(),
             unmet_budget: self.accounts.unmet_budget(),
-            retiring: retiring::live(&self.retiring_dir),
+            retiring,
+            external_slots: (external > 0).then_some(external),
         }
     }
 

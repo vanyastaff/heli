@@ -514,6 +514,35 @@ fn collect(
                             untouched,
                             format!("incremental unit untouched for {}", hours(untouched)),
                         );
+                    } else {
+                        // Inside an active unit, rustc/cargo only uses the
+                        // newest `s-*` session directory; older sessions
+                        // left by interrupted builds are dead weight.
+                        for (path, bytes, age) in stale_incremental_sessions(&entry.path(), now) {
+                            victim(
+                                Tier::Unit,
+                                path,
+                                bytes,
+                                age,
+                                format!(
+                                    "superseded incremental session untouched for {}",
+                                    hours(age)
+                                ),
+                            );
+                        }
+                    } else {
+                        // Inside an active unit, rustc/cargo only uses the
+                        // newest `s-*` session directory; older sessions
+                        // left by interrupted builds are dead weight.
+                        for (path, bytes, age) in stale_incremental_sessions(&entry.path(), now) {
+                            victim(
+                                Tier::Unit,
+                                path,
+                                bytes,
+                                age,
+                                format!("superseded incremental session untouched for {}", hours(age)),
+                            );
+                        }
                     }
                 }
                 if idle >= policy.idle_age {
@@ -673,4 +702,69 @@ pub fn plan(candidates: Vec<Victim>, dirs: &[Surveyed], goals: &mut Goals) -> Ve
         planned.push(victim);
     }
     planned
+}
+
+/// Superseded `s-*` session directories inside an active incremental `unit`
+/// directory: every `s-*` subdirectory except the newest one (by newest file
+/// mtime, breaking ties by name). Returns `(path, bytes, age_secs)` for each
+/// older session.
+fn stale_incremental_sessions(unit: &Path, now: u64) -> Vec<(PathBuf, u64, u64)> {
+    let Ok(entries) = std::fs::read_dir(unit) else {
+        return Vec::new();
+    };
+    let mut sessions: Vec<(PathBuf, u64, u64)> = entries
+        .filter_map(Result::ok)
+        .filter(|entry| {
+            entry.file_type().is_ok_and(|kind| kind.is_dir())
+                && entry
+                    .file_name()
+                    .to_str()
+                    .is_some_and(|name| name.starts_with("s-"))
+        })
+        .map(|entry| {
+            let path = entry.path();
+            let stats = measure(&path);
+            (path, stats.bytes, stats.newest.unwrap_or(0))
+        })
+        .collect();
+    if sessions.len() < 2 {
+        return Vec::new();
+    }
+    // Keep the single newest session; older ones are superseded.
+    sessions.sort_by(|a, b| (a.2, &a.0).cmp(&(b.2, &b.0)));
+    sessions.pop();
+    sessions
+        .into_iter()
+        .map(|(path, bytes, newest)| (path, bytes, now.saturating_sub(newest)))
+        .collect()
+}
+
+#[cfg(test)]
+mod session_tests {
+    use super::*;
+
+    #[test]
+    fn stale_incremental_sessions_keeps_only_the_newest_session() {
+        let dir = crate::test_tmp::tempdir();
+        let old = dir.path().join("s-1000-aaa");
+        let mid = dir.path().join("s-2000-bbb");
+        let newest = dir.path().join("s-3000-ccc");
+        for (path, content) in [(&old, "old-bytes"), (&mid, "mid"), (&newest, "fresh")] {
+            std::fs::create_dir_all(path).unwrap();
+            std::fs::write(path.join("dep-graph.bin"), content).unwrap();
+        }
+        // Set distinct mtimes so ordering is deterministic.
+        let base = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+        for (path, offset) in [(&old, 10), (&mid, 20), (&newest, 30)] {
+            std::fs::File::options()
+                .write(true)
+                .open(path.join("dep-graph.bin"))
+                .unwrap()
+                .set_modified(base + std::time::Duration::from_secs(offset))
+                .unwrap();
+        }
+        let stale = stale_incremental_sessions(dir.path(), 1_700_000_100);
+        let paths: Vec<PathBuf> = stale.into_iter().map(|(path, _, _)| path).collect();
+        assert_eq!(paths, vec![old, mid]);
+    }
 }

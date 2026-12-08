@@ -539,10 +539,7 @@ impl Compilation {
 
     /// The key of the compilation `args` with `rustc`, when it can be told.
     fn key(&self, rustc: &Path, args: &[OsString]) -> Option<String> {
-        let version = Command::new(rustc).arg("-vV").output().ok()?;
-        if !version.status.success() {
-            return None;
-        }
+        let version = rustc_version(&self.crates, rustc)?;
         let mut hasher = Sha256::new();
         let mut field = |name: &str, value: &[u8]| {
             hasher.update((name.len() as u64).to_le_bytes());
@@ -551,7 +548,7 @@ impl Compilation {
             hasher.update(value);
         };
         field("schema", &SCHEMA.to_le_bytes());
-        field("rustc", &version.stdout);
+        field("rustc", &version);
         if let Some(local) = &self.local {
             field("tree", local.tree.as_bytes());
         }
@@ -1193,10 +1190,13 @@ fn link(from: &Path, to: &Path) -> std::io::Result<()> {
 
 /// Copies `from` into `to` via a sibling temporary file and rename so a
 /// concurrent reader never sees a partially written file, optionally setting
-/// its modified time before moving it into place.
+/// its modified time before moving it into place. Uses a filesystem reflink
+/// (copy-on-write clone) when supported so cloned check/newer artifacts cost
+/// no extra disk while keeping an independent inode and mtime.
 fn copy_atomic(from: &Path, to: &Path, time: Option<std::time::SystemTime>) -> std::io::Result<()> {
     let tmp = temp_beside(to);
-    let result = fs::copy(from, &tmp).and_then(|_| {
+    let cloned = try_reflink(from, &tmp).is_ok();
+    let result = if cloned { Ok(0) } else { fs::copy(from, &tmp) }.and_then(|_| {
         if let Some(time) = time {
             File::options()
                 .write(true)
@@ -1210,6 +1210,92 @@ fn copy_atomic(from: &Path, to: &Path, time: Option<std::time::SystemTime>) -> s
         remove(&tmp);
     }
     result
+}
+
+/// Attempts a zero-copy filesystem reflink (copy-on-write clone) of `from`
+/// to `to` (`to` must not exist). Returns `Unsupported` where the platform
+/// or filesystem does not support reflinks.
+fn try_reflink(from: &Path, to: &Path) -> std::io::Result<()> {
+    #[cfg(target_os = "macos")]
+    {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        unsafe extern "C" {
+            fn clonefile(
+                src: *const std::ffi::c_char,
+                dst: *const std::ffi::c_char,
+                flags: u32,
+            ) -> std::ffi::c_int;
+        }
+        let src = CString::new(from.as_os_str().as_bytes())
+            .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "NUL in path"))?;
+        let dst = CString::new(to.as_os_str().as_bytes())
+            .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "NUL in path"))?;
+        // SAFETY: both paths are NUL-terminated C strings.
+        if unsafe { clonefile(src.as_ptr(), dst.as_ptr(), 0) } == 0 {
+            Ok(())
+        } else {
+            Err(std::io::Error::last_os_error())
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let src = File::open(from)?;
+        let dst = File::options().write(true).create_new(true).open(to)?;
+        match rustix::fs::ioctl_ficlone(&dst, &src) {
+            Ok(()) => Ok(()),
+            Err(error) => {
+                drop(dst);
+                remove(to);
+                Err(error.into())
+            }
+        }
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        let _ = (from, to);
+        Err(std::io::Error::from(std::io::ErrorKind::Unsupported))
+    }
+}
+
+/// The stdout of `rustc -vV`, cached under `<crates>/.rustc-vV/` by the
+/// compiler binary's path, size and modified time so each crate compilation
+/// does not pay a full `rustc` process spawn (~50 ms on Windows).
+fn rustc_version(crates: &Path, rustc: &Path) -> Option<Vec<u8>> {
+    let cache_path = rustc_version_cache_path(crates, rustc);
+    if let Some(path) = &cache_path
+        && let Ok(cached) = fs::read(path)
+        && !cached.is_empty()
+    {
+        return Some(cached);
+    }
+    let output = Command::new(rustc).arg("-vV").output().ok()?;
+    if !output.status.success() || output.stdout.is_empty() {
+        return None;
+    }
+    if let Some(path) = &cache_path
+        && let Some(parent) = path.parent()
+        && fs::create_dir_all(parent).is_ok()
+    {
+        let _ = write_atomic(path, &output.stdout);
+    }
+    Some(output.stdout)
+}
+
+fn rustc_version_cache_path(crates: &Path, rustc: &Path) -> Option<PathBuf> {
+    let canonical = fs::canonicalize(rustc).unwrap_or_else(|_| rustc.to_path_buf());
+    let meta = fs::metadata(&canonical).ok()?;
+    let mtime = meta
+        .modified()
+        .ok()?
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?
+        .as_nanos();
+    let mut hasher = Sha256::new();
+    hasher.update(canonical.as_os_str().as_encoded_bytes());
+    hasher.update(meta.len().to_le_bytes());
+    hasher.update(mtime.to_le_bytes());
+    Some(crates.join(".rustc-vV").join(hex(&hasher.finalize())))
 }
 
 /// Writes `bytes` to `to` via a sibling temporary file and rename.
@@ -1737,5 +1823,29 @@ mod tests {
         // Legacy entries without recorded sizes remain accepted if present.
         meta.sizes.clear();
         assert!(intact(dir.path(), &meta));
+    }
+
+    #[test]
+    fn rustc_version_is_cached_on_disk() {
+        let dir = crate::test_tmp::tempdir();
+        let crates = dir.path().join(".crates");
+        // Resolve the real rustc binary path (cargo always passes an absolute path).
+        let sysroot = Command::new("rustc")
+            .args(["--print", "sysroot"])
+            .output()
+            .expect("rustc --print sysroot");
+        let rustc = PathBuf::from(std::str::from_utf8(&sysroot.stdout).unwrap().trim())
+            .join("bin")
+            .join(format!("rustc{}", std::env::consts::EXE_SUFFIX));
+        let first = rustc_version(&crates, &rustc).expect("first rustc -vV");
+        assert!(
+            std::str::from_utf8(&first)
+                .unwrap_or("")
+                .starts_with("rustc ")
+        );
+        let cache_file = rustc_version_cache_path(&crates, &rustc).expect("cache path");
+        assert!(cache_file.is_file(), "version cache file should be written");
+        let second = rustc_version(&crates, &rustc).expect("cached rustc -vV");
+        assert_eq!(first, second);
     }
 }

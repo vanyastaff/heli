@@ -1,5 +1,31 @@
 # Changelog
 
+## 0.0.10
+
+After upgrading, run `cargo heli restart` (or `cargo heli self-upgrade`,
+which replaces the daemon itself).
+
+### Added
+
+- **Cached `rustc -vV` in shared crates** (`[store] shared_crates = true`).
+  The compiler wrapper now caches `rustc -vV` stdout under
+  `<store>/.crates/.rustc-vV/` keyed by the compiler binary's canonical
+  path, size and modified time, avoiding a full `rustc` process spawn per
+  crate (~50 ms per crate on Windows, saving ~40 s on an 800-crate
+  workspace).
+- **Copy-on-write reflinks for cloned shared-crate artifacts.** On macOS
+  (APFS, `clonefile`) and Linux (Btrfs/XFS, `FICLONE`), copied check and
+  newer-dependency artifacts are cloned zero-copy with independent inodes
+  and mtimes, falling back to atomic copy on other filesystems.
+- **Stale incremental session trimming in GC.** Inside active
+  `incremental/<unit>/` directories that are younger than `unit_hours`,
+  older `s-*` session directories left behind by interrupted builds are now
+  reclaimed as tier 1 victims while keeping the newest session intact.
+- **External slot visibility in `cargo heli status`.** When host-pool slots
+  are held outside the daemon's broker (by bare `cargo`, an external
+  jobserver client, or leaked by a killed process), `status` now reports
+  `external_slots` in JSON and `(<N> external)` on the `pool` line.
+
 ## 0.0.9
 
 After upgrading, run `cargo heli restart` (or `cargo heli self-upgrade`,

@@ -137,6 +137,11 @@ pub struct Status {
     /// an older daemon.
     #[serde(default)]
     pub retiring: Vec<Retiring>,
+    /// Host-pool slots in use outside this daemon's broker (held by bare
+    /// cargo, an external jobserver client, or leaked by a killed process);
+    /// absent when 0 or from an older daemon.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external_slots: Option<u32>,
 }
 
 /// A daemon that handed over and serves its runs to their end
@@ -535,6 +540,7 @@ impl Status {
             unmet_budget: None,
             saturation: None,
             retiring: Vec::new(),
+            external_slots: None,
         }
     }
 
@@ -578,12 +584,18 @@ impl Status {
             }
         };
         if let Some(pool) = &self.pool {
+            let external = self
+                .external_slots
+                .filter(|&slots| slots > 0)
+                .map(|slots| format!(" ({slots} external)"))
+                .unwrap_or_default();
             text.push_str(&format!(
-                "pool    {} slots: {} in use, {} free, {} withheld{}\n",
+                "pool    {} slots: {} in use, {} free, {} withheld{}{}\n",
                 pool.slots,
                 pool.in_use,
                 pool.free,
                 pool.withheld,
+                external,
                 self.saturation
                     .as_ref()
                     .map(Saturation::text)
@@ -882,5 +894,24 @@ mod disk_tests {
         });
         let target: TargetUse = serde_json::from_value(older).expect("an older target");
         assert_eq!(target.superseded, 0);
+    }
+
+    #[test]
+    fn external_slots_are_shown_on_the_pool_line_when_nonzero() {
+        let status = Status {
+            pool: Some(super::Pool {
+                slots: 32,
+                free: 0,
+                withheld: 0,
+                in_use: 32,
+            }),
+            external_slots: Some(32),
+            ..Status::without_daemon()
+        };
+        let text = status.to_text(0);
+        assert!(
+            text.contains("pool    32 slots: 32 in use, 0 free, 0 withheld (32 external)\n"),
+            "{text}"
+        );
     }
 }
