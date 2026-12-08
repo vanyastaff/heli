@@ -530,19 +530,6 @@ fn collect(
                                 ),
                             );
                         }
-                    } else {
-                        // Inside an active unit, rustc/cargo only uses the
-                        // newest `s-*` session directory; older sessions
-                        // left by interrupted builds are dead weight.
-                        for (path, bytes, age) in stale_incremental_sessions(&entry.path(), now) {
-                            victim(
-                                Tier::Unit,
-                                path,
-                                bytes,
-                                age,
-                                format!("superseded incremental session untouched for {}", hours(age)),
-                            );
-                        }
                     }
                 }
                 if idle >= policy.idle_age {
