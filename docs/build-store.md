@@ -875,10 +875,31 @@ in that spelling.
 compilation it shares: `hit`; `miss`, with why the newest entry of its key
 did not serve; `copy`, where a file could not be hard-linked (another
 volume, NTFS's limit of 1023 links); `unshared` and `unpublished`, with
-why. A build script's runs have `script-hit`, `script-miss` and, when a run
+why; `pass`, for a compilation that is not one heli shares (`incremental`,
+`local crate`, …). A build script's runs have `script-hit`, `script-miss` and, when a run
 is not kept, `script-unkept` or `script-unshared`, each with why ([shared
-build scripts](#shared-build-scripts)). It is set aside as `log.1` at 4 MiB. `status` does not summarise it
-yet.
+build scripts](#shared-build-scripts)). It is set aside as `log.1` at 4 MiB.
+
+**What was shared** is said where it is looked for (`src/sharing.rs`):
+
+- **Per run**, a line before the footer, also kept in the run's record
+  (`cargo heli log <run>`): `cargo-heli: r17: shared crates: 790 linked, 12
+  compiled, 21 not shareable (local crate 14, incremental 7)`, followed by
+  `; shared build scripts: 30 replayed, 2 run` where the stand-in was
+  active. A run that compiled nothing has no line, and quiet mode's line on
+  success leaves it to the record. The daemon gives the run a file of its own
+  beside its record (`HELI_SHARED_TALLY`), which each wrapper and stand-in
+  process appends one line to; it reads and removes it when the run ends. A
+  build by a cargo nested in the run is counted with it. A command run
+  directly, without the daemon, has no line.
+- **`status`** says `sharing off`, or how many of the compilations that
+  could be shared over the last hour were linked, from the logs of the
+  stores ([observability](observability.md)).
+- **`doctor`** notes sharing that is off where several worktrees of one
+  repository build in the stores (`sharing-off`), and sharing that linked
+  under 5 % of at least 20 compilations over the last hour, with the most
+  common reason of those compiled (`sharing-misses`). It reads the same
+  stores as `status`.
 
 When rustc, run through the wrapper, fails on a damaged crate file (E0786,
 or "only metadata stub"), the wrapper adds each `--extern` file's size and

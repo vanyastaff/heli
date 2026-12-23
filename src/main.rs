@@ -67,6 +67,7 @@ mod runlog;
 mod scripts;
 mod session;
 mod setup;
+mod sharing;
 mod source;
 mod status;
 mod store;

@@ -122,6 +122,12 @@ pub struct Inputs {
     /// The running daemon's host pool's slots and saturation, when one
     /// answers.
     pub pool: Option<(u32, crate::status::Saturation)>,
+    /// What the stores' logs say of shared crates lately, and whether
+    /// they are on (`crate::sharing`).
+    pub sharing: Option<crate::sharing::Recent>,
+    /// The repository with several worktrees building in the stores, and
+    /// how many.
+    pub worktrees: Option<(PathBuf, usize)>,
     /// Now, in seconds since 1970: what "the last hour" of the event log
     /// counts back from.
     pub now: u64,
@@ -312,6 +318,16 @@ pub fn gather(cwd: &Path) -> Inputs {
             let floor = store.floor_mb?.saturating_mul(1 << 20);
             Some((crate::store::volume::free(dir)?, floor))
         });
+        let registry = crate::locations::Locations::resolve()
+            .map(|locations| crate::store::registry::Registry::load(&locations.state_dir))
+            .unwrap_or_default();
+        let stores = crate::sharing::stores(&store, &registry, cwd);
+        inputs.sharing = Some(crate::sharing::Recent::gather(
+            &store,
+            &stores,
+            crate::clock::now(),
+        ));
+        inputs.worktrees = crate::sharing::many_worktrees(&stores);
     }
     inputs.repository_profiles =
         crate::profiles::repository(&crate::worktree::of(cwd)).unwrap_or_default();
@@ -817,6 +833,37 @@ pub fn diagnose(inputs: &Inputs) -> Report {
             "Set HELI_STATE_DIR and HELI_CONFIG, as user environment variables so that every process gets them, to paths outside AppData, for example %USERPROFILE%\\.heli\\state and %USERPROFILE%\\.heli\\config.toml.",
         );
     }
+    if let Some(sharing) = &inputs.sharing {
+        if let (false, Some((repository, worktrees))) = (sharing.enabled, &inputs.worktrees) {
+            add(
+                "sharing-off",
+                "note",
+                format!(
+                    "shared crates are off, and {worktrees} worktrees of {} build here: each compiles the same dependencies again and keeps its own copy.",
+                    repository.display()
+                ),
+                "Set `[store] shared_crates = true` in heli's configuration (docs/build-store.md#shared-crates).",
+            );
+        }
+        // Under 5 % of enough compilations to tell.
+        if sharing.enabled && sharing.decisions() >= 20 && sharing.hits * 20 < sharing.decisions() {
+            let reason = sharing
+                .top_reason
+                .as_ref()
+                .map(|top| format!(" The most common reason: {} ({}).", top.reason, top.count))
+                .unwrap_or_default();
+            add(
+                "sharing-misses",
+                "note",
+                format!(
+                    "shared crates are on, but only {} of {} compilations were linked over the last hour.{reason}",
+                    sharing.hits,
+                    sharing.decisions()
+                ),
+                "`.crates/log` in the store says why each was compiled; a new toolchain, or dependencies no worktree built yet, pass on their own.",
+            );
+        }
+    }
     let client = env!("CARGO_PKG_VERSION");
     if let Some(version) = &inputs.daemon_version
         && crate::status::older(version, client)
@@ -975,6 +1022,42 @@ mod tests {
             ["0.0.5"]
         );
         assert_eq!(failed_installs("not toml"), Vec::<String>::new());
+    }
+
+    /// Sharing off where several worktrees of a repository build, and
+    /// sharing on that links next to nothing, are reported.
+    #[test]
+    fn sharing_that_is_off_or_links_nothing_is_reported() {
+        let with = |enabled, hits, misses, worktrees| Inputs {
+            sharing: Some(crate::sharing::Recent {
+                enabled,
+                hits,
+                misses,
+                top_reason: Some(crate::sharing::TopReason {
+                    reason: "no entry".to_owned(),
+                    count: misses,
+                }),
+                ..crate::sharing::Recent::default()
+            }),
+            worktrees,
+            ..Inputs::default()
+        };
+        let many = || Some((PathBuf::from("D:/flui/.git"), 3));
+        let off = diagnose(&with(false, 0, 0, many()));
+        assert_eq!(ids(&off), ["sharing-off"]);
+        assert!(off.findings[0].message.contains("3 worktrees"), "{off:?}");
+        assert!(diagnose(&with(false, 0, 0, None)).findings.is_empty());
+
+        let missed = diagnose(&with(true, 1, 99, many()));
+        assert_eq!(ids(&missed), ["sharing-misses"]);
+        assert!(
+            missed.findings[0].message.contains("1 of 100")
+                && missed.findings[0].message.contains("no entry (99)"),
+            "{missed:?}"
+        );
+        // Too few to tell, or linking well.
+        assert!(diagnose(&with(true, 0, 19, many())).findings.is_empty());
+        assert!(diagnose(&with(true, 50, 50, many())).findings.is_empty());
     }
 
     #[test]

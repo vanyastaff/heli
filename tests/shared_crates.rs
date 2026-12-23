@@ -1231,3 +1231,134 @@ fn a_workspace_crate_a_proc_macro_compiled_a_path_into_is_not_shared() {
     // What compiles no path of its worktree in is still shared.
     assert_eq!(entries_of(&store, "here"), 1);
 }
+
+/// What sharing did for a run is said before its footer, kept in the run's
+/// record, and summed up by `status`: a first build compiles each
+/// dependency, a second worktree links them, and the consumer's own crate
+/// is not shared.
+#[test]
+fn a_run_and_status_say_what_was_shared() {
+    let fixture = Fixture::new("basic");
+    let store = fixture.path("store");
+    fixture.configure(&format!(
+        "[store]\npaths = ['{}']\nshared_crates = true\n",
+        store.display()
+    ));
+    let vendor = vendor(&fixture);
+    let first = project(&fixture, "first", &vendor);
+    let second = project(&fixture, "second", &vendor);
+    let build = |dir: &Path| -> String {
+        let output = fixture
+            .heli(["--cache", "off", "build"])
+            .current_dir(dir)
+            .env_remove("CARGO_TARGET_DIR")
+            .output()
+            .expect("run heli");
+        assert_success(&output, "cargo heli build");
+        String::from_utf8_lossy(&output.stderr).into_owned()
+    };
+
+    let compiled = build(&first);
+    assert!(
+        compiled.contains(
+            "shared crates: 0 linked, 3 compiled, 1 not shareable (local crate 1)\ncargo-heli: r"
+        ),
+        "{compiled}"
+    );
+    let linked = build(&second);
+    assert!(
+        linked.contains("shared crates: 3 linked, 0 compiled, 1 not shareable (local crate 1)"),
+        "{linked}"
+    );
+
+    let run = linked
+        .rsplit("cargo heli log ")
+        .next()
+        .and_then(|rest| rest.split(')').next())
+        .expect("the footer names the run");
+    let log = fixture.heli(["log", run]).output().expect("run heli log");
+    assert_success(&log, "cargo heli log");
+    let log = String::from_utf8_lossy(&log.stderr);
+    assert!(log.contains("shared crates: 3 linked"), "{log}");
+
+    let status = fixture.status();
+    assert_eq!(status["sharing"]["enabled"], true, "{status}");
+    assert_eq!(status["sharing"]["hits"], 3, "{status}");
+    assert_eq!(status["sharing"]["misses"], 3, "{status}");
+    let text = fixture.heli(["status"]).output().expect("run heli status");
+    assert_success(&text, "cargo heli status");
+    let text = String::from_utf8_lossy(&text.stdout);
+    assert!(
+        text.contains("sharing on, 50 % of 6 shared crates linked over the last hour"),
+        "{text}"
+    );
+}
+
+/// A test run builds and then tests: one line, with the build's counts.
+#[test]
+fn a_nextest_run_says_once_what_its_build_shared() {
+    support::require_nextest();
+    let fixture = Fixture::new("basic");
+    let store = fixture.path("store");
+    fixture.configure(&format!(
+        "[store]\npaths = ['{}']\nshared_crates = true\n",
+        store.display()
+    ));
+    let vendor = vendor(&fixture);
+    let first = project(&fixture, "first", &vendor);
+    let second = project(&fixture, "second", &vendor);
+    heli_in(&fixture, &first, &["build"]);
+
+    let output = fixture
+        .heli(["--cache", "off", "nextest", "run"])
+        .current_dir(&second)
+        .env_remove("CARGO_TARGET_DIR")
+        .output()
+        .expect("run heli");
+    assert_success(&output, "cargo heli nextest run");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(stderr.matches("shared crates:").count(), 1, "{stderr}");
+    // The consumer twice: its library and its test harness.
+    assert!(
+        stderr.contains("shared crates: 3 linked, 0 compiled, 2 not shareable (local crate 2)"),
+        "{stderr}"
+    );
+}
+
+/// `doctor` reads the stores and their owners: with sharing off, two
+/// worktrees of one repository that build in a store are reported.
+#[test]
+fn doctor_reports_sharing_off_where_two_worktrees_build() {
+    let fixture = Fixture::new("basic");
+    let store = fixture.path("store");
+    fixture.configure(&format!("[store]\npaths = ['{}']\n", store.display()));
+    let vendor = vendor(&fixture);
+    let first = project(&fixture, "first", &vendor);
+    commit(&first);
+    let second = fixture.path("second");
+    let git = std::process::Command::new("git")
+        .args(["worktree", "add", "--quiet"])
+        .arg(&second)
+        .current_dir(&first)
+        .output()
+        .expect("run git worktree add");
+    assert_success(&git, "git worktree add");
+    heli_in(&fixture, &first, &["build"]);
+    heli_in(&fixture, &second, &["build"]);
+
+    let output = fixture
+        .heli(["doctor", "--json"])
+        .current_dir(&first)
+        .output()
+        .expect("run heli doctor");
+    assert_success(&output, "cargo heli doctor --json");
+    let report: Value = serde_json::from_slice(&output.stdout).expect("a JSON report");
+    let off = report["findings"]
+        .as_array()
+        .expect("findings")
+        .iter()
+        .find(|finding| finding["id"] == "sharing-off")
+        .unwrap_or_else(|| panic!("no sharing-off in {report}"));
+    let message = off["message"].as_str().expect("a message");
+    assert!(message.contains("2 worktrees"), "{message}");
+}

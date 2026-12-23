@@ -204,6 +204,13 @@ impl RunLog {
         }
     }
 
+    /// Where the processes of `run` record what they shared
+    /// (`crate::sharing`), beside its record; pruned with it, should a run
+    /// leave it behind.
+    pub fn tally(&self, run: RunId) -> PathBuf {
+        record_path(&self.dir, run).with_extension("tally")
+    }
+
     /// Deletes the oldest records, except those in use (`live`), until
     /// there is room for one more within the limits.
     fn prune(&self, live: &BTreeMap<u64, usize>) {
@@ -231,8 +238,9 @@ impl RunLog {
             }
             if !live.contains_key(&number)
                 && !spared.contains(&number)
-                && std::fs::remove_file(path).is_ok()
+                && std::fs::remove_file(&path).is_ok()
             {
+                let _ = std::fs::remove_file(path.with_extension("tally"));
                 count -= 1;
                 bytes -= size;
             }
