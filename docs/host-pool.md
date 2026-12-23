@@ -274,7 +274,7 @@ nextest's `-E`), short `-p` lists, and `--priority background` for sweeps.
     pool, since a take that never waits loses every released slot to them.
     Meanwhile the broker lends none and takes one back from the run that
     uses the most, because a run with work pending never returns a slot by
-    itself. On Windows the semaphore serves its waiters in the order they
+    itself; one for each wait, even where another reader wins it. On Windows the semaphore serves its waiters in the order they
     came (Win32 promises no strict order); on Unix a FIFO promises none, so
     there it is best effort, and a wait cannot be cancelled: the slot it
     takes after memory recovers goes straight back.

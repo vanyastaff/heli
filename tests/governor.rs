@@ -1197,7 +1197,13 @@ fn a_stub_error_is_named_out_of_commit_only_when_memory_was_short() {
         &echo,
         "error: only metadata stub found for `rlib` dependency `test`",
     );
-    assert!(stderr.contains(OUT_OF_COMMIT), "{stderr}");
+    let hedged = |stderr: &str| {
+        stderr.contains("cargo-heli: memory was short during this run")
+            && !stderr.contains("not damaged")
+            && !stderr.contains("not a source error")
+    };
+    assert!(hedged(&stderr), "{stderr}");
     let mmap = failing_run(&fixture, &echo, MMAP_FAILED);
-    assert!(mmap.contains(OUT_OF_COMMIT), "{mmap}");
+    assert!(hedged(&mmap), "{mmap}");
+    assert_eq!(fixture.events_named("out-of-commit").len(), 2);
 }

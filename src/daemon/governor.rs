@@ -271,7 +271,9 @@ impl Governor {
                 ),
                 Some(Err(error)) => {
                     log.write(&format!("cannot wait for a slot to withhold: {error}"));
-                    line = None;
+                    if let Some(line) = line.take() {
+                        line.stop();
+                    }
                 }
                 Some(Ok(None)) | None => {}
             }
@@ -379,7 +381,9 @@ impl Governor {
                         line.join();
                     }
                 }
-                Ok(None) => {}
+                // No more may be withheld: waiting would only keep the
+                // broker from lending.
+                Ok(None) => leave(line.as_deref()),
                 Err(error) => log.write(&format!("cannot withhold a slot: {error}")),
             }
             return;
@@ -542,5 +546,57 @@ impl Watermarks {
             && sample
                 .commit_available
                 .is_none_or(|commit| commit > self.high)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::ffi::OsString;
+    use std::sync::Arc;
+
+    use serde_json::Value;
+
+    use super::{Governor, MB};
+    use crate::config::Config;
+    use crate::daemon::Log;
+    use crate::daemon::events::Events;
+    use crate::memory;
+    use crate::pool::{Line, Pool};
+
+    /// Once no more may be withheld, the governor leaves the line it is in:
+    /// the broker would lend nothing for as long as it stayed.
+    #[test]
+    fn the_governor_leaves_the_line_once_no_more_may_be_withheld() {
+        let dir = crate::test_tmp::tempdir();
+        let name = if cfg!(windows) {
+            OsString::from(format!("heli-leaves-test-{}", std::process::id()))
+        } else {
+            dir.path().join("pool").into_os_string()
+        };
+        let pool = Arc::new(Pool::open(&name, 2).unwrap().0);
+        let other = Pool::open(&name, 2).unwrap().0;
+        assert_eq!(pool.withhold().unwrap(), Some(1));
+        assert!(other.lend(&std::sync::atomic::AtomicU32::new(0)).unwrap());
+        let mut line = Some(Line::new(Arc::clone(&pool)).unwrap());
+        line.as_ref().unwrap().join();
+        assert!(pool.owed());
+
+        let config = Config::default();
+        let governor = Governor::new(&config, dir.path().join("config.toml")).unwrap();
+        let sample = memory::Sample {
+            total: 65_536 * MB,
+            available: MB,
+            commit_available: None,
+        };
+        governor.govern(
+            &sample,
+            &pool,
+            &mut line,
+            &mut Value::Null,
+            &Events::new(dir.path().join("events"), MB),
+            &Log { file: None },
+        );
+        assert!(!pool.owed());
+        line.unwrap().stop();
     }
 }

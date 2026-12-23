@@ -517,9 +517,15 @@ fn dispose(
         }
         remove_but(victim, locks, removing).map_err(failed)?;
     }
-    drop(held);
+    // Windows may not remove a directory while a lock file open in it is
+    // still pending deletion: the locks go first there. Elsewhere a locked
+    // file is unlinked like any other, and the locks are kept until all is
+    // gone.
+    let held = (!cfg!(windows)).then_some(held);
     removing(victim);
-    remove(victim).map_err(failed)
+    let removed = remove(victim);
+    drop(held);
+    removed.map_err(failed)
 }
 
 /// The directories of cargo's fingerprints below `dir`, never through a
@@ -679,7 +685,8 @@ mod tests {
             std::slice::from_ref(&lock),
             None,
             &mut |path| {
-                if path != victim {
+                // Windows lets the locks go before the victim itself.
+                if !(cfg!(windows) && path == victim) {
                     assert!(
                         matches!(crate::store::try_lock(&lock), Lock::Held),
                         "cargo could lock while {} goes",

@@ -1125,7 +1125,7 @@ impl Daemon {
         if !(signs.certain || lows.pressed && signs.possible) {
             return;
         }
-        let line = exhaustion_line(lows);
+        let line = exhaustion_line(lows, signs.certain);
         let recorded = record.output(Channel::Stderr, line.as_bytes());
         live.append(Channel::Stderr, line.into_bytes(), recorded);
         self.events.record(
@@ -1655,8 +1655,9 @@ struct Execution<'a, 'r> {
     scan: &'a mut Scan,
 }
 
-/// What a run that failed for want of memory says last.
-fn exhaustion_line(lows: Lows) -> String {
+/// What a run that failed for want of memory says last. Without a `certain`
+/// sign, only that it is the likely cause: a damaged file shows the same.
+fn exhaustion_line(lows: Lows, certain: bool) -> String {
     let gb = |bytes: u64| format!("{:.1} GB", bytes as f64 / f64::from(1 << 30));
     let mut seen = Vec::new();
     if let Some(commit) = lows.commit_available {
@@ -1670,10 +1671,17 @@ fn exhaustion_line(lows: Lows) -> String {
     } else {
         format!(" (least available during it: {})", seen.join(", "))
     };
-    format!(
-        "cargo-heli: {RAN_OUT} during this run; this is not a source error \
-         and the artifacts are not damaged. Run it again.{seen}\n"
-    )
+    if certain {
+        format!(
+            "cargo-heli: {RAN_OUT} during this run; this is not a source error \
+             and the artifacts are not damaged. Run it again.{seen}\n"
+        )
+    } else {
+        format!(
+            "cargo-heli: memory was short during this run; a failure to map a file \
+             or to allocate is likely that. Run it again.{seen}\n"
+        )
+    }
 }
 
 /// The test slots a test run asks for: as many as the threads asked for,
