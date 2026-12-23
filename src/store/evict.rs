@@ -584,9 +584,16 @@ fn disk_full(error: &std::io::Error) -> bool {
         || (cfg!(windows) && matches!(error.raw_os_error(), Some(39 | 112)))
 }
 
-/// Deletes the file or directory `path`.
+/// Deletes the file or directory `path`; a link goes, not what it names.
 fn remove(path: &Path) -> std::io::Result<()> {
-    if std::fs::symlink_metadata(path)?.is_dir() {
+    let kind = std::fs::symlink_metadata(path)?.file_type();
+    // Windows removes a link to a directory (a symlink or a junction) as a
+    // directory.
+    #[cfg(windows)]
+    if std::os::windows::fs::FileTypeExt::is_symlink_dir(&kind) {
+        return std::fs::remove_dir(path);
+    }
+    if kind.is_dir() {
         std::fs::remove_dir_all(path)
     } else {
         std::fs::remove_file(path)
@@ -689,6 +696,38 @@ mod tests {
         first.sort();
         assert_eq!(first, [".fingerprint", "fingerprint"]);
         assert_eq!(removed.last().unwrap(), "build");
+    }
+
+    /// A link to a directory inside the victim goes as a link: what it names
+    /// stays.
+    #[test]
+    fn a_delete_in_place_removes_a_directory_link_as_a_link() {
+        let root = crate::test_tmp::tempdir();
+        let victim = root.path().join("build");
+        let outside = root.path().join("outside");
+        std::fs::create_dir_all(&victim).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("keep"), "keep").unwrap();
+        let link = victim.join("link");
+        #[cfg(windows)]
+        {
+            // A junction needs no privilege.
+            let made = std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(&link)
+                .arg(&outside)
+                .output()
+                .unwrap();
+            assert!(made.status.success(), "{made:?}");
+        }
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&outside, &link).unwrap();
+
+        let full = std::io::Error::from(std::io::ErrorKind::StorageFull);
+        dispose(&victim, Err(full), &[], None, &mut |_| {}).unwrap();
+
+        assert!(!victim.exists());
+        assert!(outside.join("keep").exists());
     }
 
     /// A cargo that locked the victim after the rename failed keeps it.

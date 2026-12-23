@@ -21,8 +21,8 @@
 //!   processes took with them when they died. While slots are missing and
 //!   the pool is not quiet, `status` says what keeps it so.
 //!
-//! It also says whether memory is short now ([`Governor::pressed`]), which
-//! new runs wait out, and keeps the least memory seen since a run started
+//! It also says whether memory is short now ([`Governor::pressed`]), has new
+//! runs wait when it has not been for long ([`Governor::holds_runs`]), and keeps the least memory seen since a run started
 //! ([`Watch`]), which tells a run that failed for want of it.
 //!
 //! Each of these goes to the event log (`super::events`). `status` shows a
@@ -32,7 +32,7 @@
 //! test seam's, as are the memory figures (`crate::config::Seam`).
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
@@ -44,6 +44,10 @@ use crate::{clock, config, memory, status};
 
 use super::Log;
 use super::events::Events;
+
+/// How long, by its clock, memory must have been short for new runs to stop
+/// waiting for it.
+const HOLD_RUNS: u64 = 2 * 60 * 1000;
 
 /// How often the governor looks.
 const TICK: Duration = Duration::from_millis(100);
@@ -75,8 +79,9 @@ pub struct Governor {
     /// Why the pool is short of its target and cannot be topped up, for
     /// `status`.
     blocked: Mutex<Option<status::TopUpBlocked>>,
-    /// Whether the last sample was below the low watermark.
-    low: AtomicBool,
+    /// Its clock at the first of the samples below the low watermark that
+    /// the last one ends; `None` when the last one was not below it.
+    low_since: Mutex<Option<u64>>,
     /// Its clock at its last look: milliseconds.
     clock: AtomicU64,
     /// The watches of the runs in flight.
@@ -128,7 +133,7 @@ impl Governor {
             seam,
             memory: Mutex::new(None),
             blocked: Mutex::new(None),
-            low: AtomicBool::new(false),
+            low_since: Mutex::new(None),
             clock: AtomicU64::new(0),
             watches: Mutex::new(Vec::new()),
         })
@@ -145,12 +150,22 @@ impl Governor {
 
     /// Whether memory was below the low watermark at the last sample.
     pub fn pressed(&self) -> bool {
-        self.low.load(Ordering::SeqCst)
+        self.low_since().is_some()
     }
 
-    /// Its clock at its last look: milliseconds.
-    pub fn clock_ms(&self) -> u64 {
-        self.clock.load(Ordering::SeqCst)
+    /// Whether a new run is to wait for memory: it is short, and has been for
+    /// less than [`HOLD_RUNS`]. Short for longer, what holds it is not about
+    /// to let go (it may be nothing of heli's), and no run waits for it.
+    pub fn holds_runs(&self) -> bool {
+        self.low_since().is_some_and(|since| {
+            self.clock.load(Ordering::SeqCst).saturating_sub(since) < HOLD_RUNS
+        })
+    }
+
+    fn low_since(&self) -> std::sync::MutexGuard<'_, Option<u64>> {
+        self.low_since
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Watches memory from the last sample on.
@@ -172,7 +187,11 @@ impl Governor {
         let pressed = sample.is_some_and(|sample| {
             Watermarks::new(&self.config, sample.total).is_ok_and(|marks| marks.pressed(sample))
         });
-        self.low.store(pressed, Ordering::SeqCst);
+        let now = self.clock.load(Ordering::SeqCst);
+        {
+            let mut since = self.low_since();
+            *since = pressed.then(|| since.unwrap_or(now));
+        }
         let Some(sample) = sample else {
             return;
         };
@@ -230,8 +249,11 @@ impl Governor {
         loop {
             // The pool is a new daemon's after a handover: it governs it.
             while handed_over.load(Ordering::SeqCst) {
-                if let Some(line) = &line {
-                    line.leave();
+                // The new daemon watches the memory: nothing here is held for
+                // it, and the place in line, with its handle, is given up.
+                *self.low_since() = None;
+                if let Some(line) = line.take() {
+                    line.stop();
                 }
                 std::thread::sleep(Duration::from_secs(3600));
             }
@@ -262,8 +284,13 @@ impl Governor {
                 last_sample = Some(now);
                 let sample = read(&seam);
                 self.observe(sample.as_ref().ok());
-                if let Ok(sample) = &sample {
-                    self.govern(sample, pool, &mut line, &mut pressed_at, events, log);
+                match &sample {
+                    Ok(sample) => {
+                        self.govern(sample, pool, &mut line, &mut pressed_at, events, log);
+                    }
+                    // Nothing says memory is short still: stop waiting, or
+                    // the broker lends none until it can be read again.
+                    Err(_) => leave(line.as_deref()),
                 }
                 let now_held = look(pool, &direct_runs, &known_holders);
                 quiet_since = now_held.quiet().then(|| quiet_since.unwrap_or(now));
@@ -321,6 +348,7 @@ impl Governor {
         // A total that changed (the seam's) can only make the watermarks
         // unusable; the governor then waits for usable ones.
         let Ok(marks) = Watermarks::new(&self.config, sample.total) else {
+            leave(line.as_deref());
             return;
         };
         let figures = json!({
@@ -357,9 +385,7 @@ impl Governor {
             return;
         }
         // Before the withheld slots come back: not to take one of them.
-        if let Some(line) = line {
-            line.leave();
-        }
+        leave(line.as_deref());
         if marks.relieved(sample) {
             match pool.return_withheld() {
                 Ok(0) => {}
@@ -401,6 +427,13 @@ impl Governor {
             }
         };
         *self.memory.lock().unwrap_or_else(PoisonError::into_inner) = shown;
+    }
+}
+
+/// Ends the wait of `line`, if there is one, for a slot.
+fn leave(line: Option<&Line>) {
+    if let Some(line) = line {
+        line.leave();
     }
 }
 

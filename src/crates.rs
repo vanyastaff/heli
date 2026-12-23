@@ -49,7 +49,7 @@ use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
 
-use crate::exhaustion::Signs;
+use crate::exhaustion::{RAN_OUT, Signs};
 use serde::{Deserialize, Serialize};
 
 /// Set, to `1`, in the environment of a run whose `RUSTC_WRAPPER` is heli:
@@ -773,17 +773,19 @@ fn damage_report(args: &[OsString]) -> String {
 }
 
 /// Says what a compilation that named damaged crate files (see
-/// [`names_damage`]) ran into: where its `signs` say the files could not be
-/// mapped or memory allocated, they are not damaged (#147).
+/// [`names_damage`]) ran into: where its `signs` name Windows' commit limit,
+/// the files are not damaged (#147). Without that name a file that could not
+/// be mapped may be torn, so it is reported.
 fn report_damage(args: &[OsString], signs: Signs) {
     let _ = std::io::stderr().write_all(failure_report(args, signs).as_bytes());
 }
 
 fn failure_report(args: &[OsString], signs: Signs) -> String {
-    if signs.certain || signs.allocation {
-        "cargo-heli: rustc could not map a crate file or allocate memory: the host ran out of \
-         commit. This is not a source error and the crate files are not damaged. Run it again.\n"
-            .to_owned()
+    if signs.certain {
+        format!(
+            "cargo-heli: rustc could not map a crate file: {RAN_OUT}. This is not a source error \
+             and the crate files are not damaged. Run it again.\n"
+        )
     } else {
         damage_report(args)
     }
@@ -2897,10 +2899,17 @@ mod tests {
         let stderr = br#"{"code":{"code":"E0786"},"children":[{"message":"failed to mmap file: The paging file is too small for this operation to complete. (os error 1455)"}]}"#;
         assert!(names_damage(stderr));
         let report = failure_report(&args(&[]), Signs::of(stderr));
-        assert!(report.contains("ran out of commit"), "{report}");
+        assert!(report.contains("ran out of "), "{report}");
         assert!(!report.contains("report this"), "{report}");
-        let torn = failure_report(&args(&[]), Signs::of(b"error[E0786]: invalid metadata"));
-        assert!(torn.contains("report this"), "{torn}");
+        for torn in [
+            &b"error[E0786]: invalid metadata"[..],
+            // rustc drops the operating system's error: the file may be torn.
+            b"error[E0786]: failed to mmap rmeta metadata: 'liba.rmeta'",
+            b"error[E0786]: invalid metadata\nmemory allocation of 8192 bytes failed",
+        ] {
+            let torn = failure_report(&args(&[]), Signs::of(torn));
+            assert!(torn.contains("report this"), "{torn}");
+        }
     }
 
     #[test]

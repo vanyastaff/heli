@@ -925,10 +925,18 @@ fn governor_withholds_from_a_saturated_pool() {
     let pool = fixture.pool();
     let waiting = std::thread::spawn(move || jobserver::Client::open(&pool).wait_and_take());
     settle();
-    client.give(1);
-    wait_until("the slot is withheld", 10, || withheld(&fixture) == 1);
-    assert!(!waiting.is_finished(), "the governor was first in line");
-    client.give(1);
+    // Only a Windows semaphore serves its waiters in turn: a FIFO may wake
+    // either, so there both slots are released at once.
+    if cfg!(windows) {
+        client.give(1);
+        wait_until("the slot is withheld", 10, || withheld(&fixture) == 1);
+        assert!(!waiting.is_finished(), "the governor was first in line");
+        client.give(1);
+    } else {
+        client.give(1);
+        client.give(1);
+        wait_until("the slot is withheld", 10, || withheld(&fixture) == 1);
+    }
     waiting
         .join()
         .expect("the waiting cargo gets the next slot");
@@ -957,6 +965,32 @@ fn relief_ends_the_governors_wait_for_a_slot() {
     client.give(1);
     settle();
     assert_eq!(fixture.status()["pool"], pool(2, 1, 0, 1));
+}
+
+/// A sample the governor cannot act on ends its wait too: it must not keep
+/// the broker from lending until memory can be read again.
+#[test]
+fn unusable_figures_end_the_governors_wait_for_a_slot() {
+    let fixture = Fixture::new("basic");
+    // The low watermark defaults to a tenth of the RAM: on a machine of 100
+    // GB it is above this high one, so the watermarks cannot be used.
+    fixture.configure("[pool]\nslots = 2\n[memory]\nhigh_watermark_mb = 8000\n");
+    fixture.set_clock(0);
+    fixture.start_daemon();
+    let client = jobserver::Client::open(&fixture.pool());
+    client.take();
+    client.take();
+    sample(&fixture, 2000);
+    settle();
+    fixture.inject_memory(Memory {
+        total_mb: 102_400,
+        ..Memory::available(1999)
+    });
+    fixture.advance_clock(1000);
+    fixture.wait_for_status("unusable figures", |status| status["memory"].is_null());
+    client.give(1);
+    settle();
+    assert_eq!(withheld(&fixture), 0, "the governor still waits");
 }
 
 /// The slots of a run's pool never come back to the host pool while its
@@ -1029,16 +1063,17 @@ fn run_waits_for_commit_while_another_is_in_flight() {
     drop(first);
 }
 
-/// The wait for memory is bounded: after ten minutes of the governor's clock
-/// the run starts, whatever the other one does.
+/// The wait for memory is bounded: once memory has been short for two minutes
+/// of the governor's clock, the run starts whatever the other one does, and so
+/// does every later run while it stays short.
 #[test]
-fn a_run_waits_for_memory_at_most_ten_minutes() {
+fn memory_short_for_two_minutes_holds_no_run() {
     let fixture = Fixture::new("basic");
     fixture.configure("[pool]\nslots = 4\n");
     fixture.set_clock(0);
     fixture.start_daemon();
     let echo = fixture.echo_args();
-    let _first = InFlight::start(&fixture);
+    let mut first = InFlight::start(&fixture);
     sample(&fixture, 2000);
     let starts = fixture.path("second.starts");
     let second = start_marked(&fixture, &echo, &starts);
@@ -1047,10 +1082,20 @@ fn a_run_waits_for_memory_at_most_ten_minutes() {
             .iter()
             .any(|run| run["phase"] == "memory")
     });
-    fixture.advance_clock(10 * 60 * 1000);
+    fixture.advance_clock(2 * 60 * 1000);
     let output = second.wait_with_output().expect("the second run");
     assert_success(&output, "the second run");
     assert!(starts.exists());
+
+    let later = start_marked(&fixture, &echo, &fixture.path("later.starts"))
+        .wait_with_output()
+        .expect("a later run");
+    assert_success(&later, "a later run");
+    let stderr = String::from_utf8_lossy(&later.stderr);
+    assert!(!stderr.contains("waiting for memory"), "{stderr}");
+    // Else both started because nothing else was in flight.
+    let first = first.run.as_mut().expect("the first run");
+    assert!(first.try_wait().expect("poll").is_none(), "it ended");
 }
 
 /// With no other run in flight a run starts whatever the memory: what holds
@@ -1090,7 +1135,16 @@ fn failing_run(fixture: &Fixture, echo: &std::path::Path, stderr: &str) -> Strin
     String::from_utf8_lossy(&output.stderr).into_owned()
 }
 
-const OUT_OF_COMMIT: &str = "cargo-heli: the host ran out of commit during this run";
+const OUT_OF_COMMIT: &str = if cfg!(windows) {
+    "cargo-heli: the host ran out of commit during this run"
+} else {
+    "cargo-heli: the host ran out of memory during this run"
+};
+
+/// A compiler that could not map an intact crate file, as rustc says it: the
+/// operating system's error is dropped.
+const MMAP_FAILED: &str = "error[E0786]: found invalid metadata files for crate \
+    `flui_interaction`\n  = note: failed to mmap rmeta metadata: 'libflui_interaction-1.rmeta'";
 
 /// A failed run whose output shows the compiler could not get memory is
 /// named for what it is, and recorded (#147).
@@ -1111,15 +1165,11 @@ fn failed_run_with_mmap_failure_is_named_out_of_commit() {
     );
     assert!(!huge.contains(OUT_OF_COMMIT), "{huge}");
     assert_eq!(fixture.events_named("out-of-commit").len(), 0);
+    // A mapping can fail for a damaged file too.
+    let mmap = failing_run(&fixture, &echo, MMAP_FAILED);
+    assert!(!mmap.contains(OUT_OF_COMMIT), "{mmap}");
+    assert_eq!(fixture.events_named("out-of-commit").len(), 0);
 
-    let mmap = failing_run(
-        &fixture,
-        &echo,
-        "error[E0786]: found invalid metadata files for crate `flui_interaction`\n  \
-         = note: failed to mmap rmeta metadata: 'libflui_interaction-1.rmeta'\n\
-         error: only metadata stub found for `rlib` dependency `test`",
-    );
-    assert!(mmap.contains(OUT_OF_COMMIT), "{mmap}");
     let paging = failing_run(
         &fixture,
         &echo,
@@ -1128,7 +1178,7 @@ fn failed_run_with_mmap_failure_is_named_out_of_commit() {
     );
     assert!(paging.contains(OUT_OF_COMMIT), "{paging}");
     let events = fixture.events_named("out-of-commit");
-    assert_eq!(events.len(), 2, "{events:?}");
+    assert_eq!(events.len(), 1, "{events:?}");
     assert_eq!(events[0]["commit_available"], 49_152 * MB, "{events:?}");
 }
 
@@ -1148,4 +1198,6 @@ fn a_stub_error_is_named_out_of_commit_only_when_memory_was_short() {
         "error: only metadata stub found for `rlib` dependency `test`",
     );
     assert!(stderr.contains(OUT_OF_COMMIT), "{stderr}");
+    let mmap = failing_run(&fixture, &echo, MMAP_FAILED);
+    assert!(mmap.contains(OUT_OF_COMMIT), "{mmap}");
 }

@@ -352,6 +352,8 @@ struct Place {
     got: Option<u32>,
     /// Why it stopped, until asked.
     failed: Option<io::Error>,
+    /// Whether its thread is to end ([`Line::stop`]).
+    stopped: bool,
 }
 
 impl Line {
@@ -365,7 +367,11 @@ impl Line {
             changed: Condvar::new(),
         });
         let worker = Arc::clone(&line);
-        std::thread::spawn(move || worker.work());
+        // Not `thread::spawn`, which panics where the thread is refused, as
+        // it may be while memory is short.
+        std::thread::Builder::new()
+            .name("heli-line".to_owned())
+            .spawn(move || worker.work())?;
         Ok(line)
     }
 
@@ -387,8 +393,17 @@ impl Line {
         }
     }
 
+    /// Stops waiting for good: its thread ends, and lets go of its handle to
+    /// the pool once the governor lets go of the line. On Unix it ends with
+    /// the wait it is in ([`Line::leave`]).
+    pub fn stop(&self) {
+        self.leave();
+        self.lock().stopped = true;
+        self.changed.notify_all();
+    }
+
     /// The slots withheld after the one it got, once for each, or why it
-    /// cannot wait.
+    /// cannot wait. Once it has said why, its thread has ended.
     pub fn got(&self) -> io::Result<Option<u32>> {
         let mut place = self.lock();
         match place.failed.take() {
@@ -400,11 +415,14 @@ impl Line {
     fn work(&self) {
         let mut place = self.lock();
         loop {
-            while !place.wanted {
+            while !place.wanted && !place.stopped {
                 place = self
                     .changed
                     .wait(place)
                     .unwrap_or_else(PoisonError::into_inner);
+            }
+            if place.stopped {
+                return;
             }
             // Armed under the lock, so a cancel is never lost.
             self.waiter.arm();
@@ -425,6 +443,7 @@ impl Line {
                 place.failed = Some(error);
                 place.wanted = false;
                 self.pool.owed.store(false, Ordering::SeqCst);
+                return;
             }
         }
     }
@@ -558,5 +577,41 @@ fn check_name(name: &OsStr) -> io::Result<&str> {
                 name.display()
             ),
         )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::ffi::OsString;
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    use super::{Line, Pool};
+
+    /// A stopped place in line ends its thread, which drops the line, and
+    /// with it the handle that would count as another holder of the pool.
+    #[test]
+    fn a_stopped_place_in_line_lets_go_of_the_pool() {
+        let dir = crate::test_tmp::tempdir();
+        let name = if cfg!(windows) {
+            OsString::from(format!("heli-line-test-{}", std::process::id()))
+        } else {
+            dir.path().join("pool").into_os_string()
+        };
+        let pool = Arc::new(Pool::open(&name, 1).unwrap().0);
+        assert_eq!(pool.jobserver.take(1).unwrap(), 1);
+        let line = Line::new(Arc::clone(&pool)).unwrap();
+        line.join();
+        line.stop();
+        drop(line);
+        // Where the wait cannot be cancelled, it ends with a slot.
+        if cfg!(unix) {
+            pool.jobserver.give(1).unwrap();
+        }
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Arc::strong_count(&pool) > 1 {
+            assert!(Instant::now() < deadline, "the line was not let go");
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
 }

@@ -883,9 +883,10 @@ yet.
 When rustc, run through the wrapper, fails on a damaged crate file (E0786,
 or "only metadata stub"), the wrapper adds each `--extern` file's size and
 link count to its stderr, to tell what was wrong with it before the next
-build writes it anew. Where the same stderr says a file could not be mapped
-or memory allocated, the file is not damaged, and the wrapper says the host
-ran out of commit instead. Without the wrapper (`shared_crates` and
+build writes it anew. Where the same stderr names the commit limit, the file
+is not damaged, and the wrapper says the host ran out of commit instead. A
+"failed to mmap" alone does not say so: a torn file may not map either.
+Without the wrapper (`shared_crates` and
 `link_slots` both unset) heli does not see the compiler.
 
 #147 reported E0786 and stub rlib errors in runs with no wrapper: the

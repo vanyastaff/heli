@@ -71,7 +71,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use crate::class::Class;
 use crate::config::Config;
-use crate::exhaustion::{Scan, Signs};
+use crate::exhaustion::{RAN_OUT, Scan, Signs};
 use crate::ipc::{self, Stream};
 use crate::locations::Locations;
 use crate::pool::broker::{Broker, Loans};
@@ -110,10 +110,6 @@ const TEST_SLOT_WAIT: Duration = Duration::from_secs(5);
 /// jobserver-aware program, an arbitrary command cannot take a token itself,
 /// so the daemon holds one for it. It still runs after this wait (G1).
 const EXEC_SLOT_WAIT: Duration = Duration::from_secs(5);
-
-/// The longest, by the governor's clock, a new run waits for memory: no run
-/// waits for another to finish for good (docs/host-pool.md).
-const MEMORY_WAIT: u64 = 10 * 60 * 1000;
 
 /// How often a run waiting for memory asks again.
 const MEMORY_LOOK: Duration = Duration::from_millis(100);
@@ -915,42 +911,28 @@ impl Daemon {
             live.end(Reply::exited(exit));
             return;
         }
-        // A run that waited for memory is keyed again, like any that waited.
-        let known = if self.wait_for_memory(id, live) {
-            None
-        } else {
-            known
-        };
-        if self.registry.cancelled(id) {
-            let exit = self.registry.end(id, NEVER_STARTED, None);
-            live.end(Reply::exited(exit));
-            return;
-        }
         // Admitted, and done waiting: another run may have passed with the
         // same key meanwhile, so the key is looked up again; after a wait,
         // the worktree may have changed too, so it is computed again first,
         // and the run takes the clients of the key it now has. Its snapshot
         // of the tree is the one the run starts on.
-        let keep = known.is_some();
-        let admitted = self.results.admitted(request, known);
-        if (!keep || request.cache == crate::protocol::Cache::Refresh)
-            && let Admitted::Run { key, .. } = &admitted
-        {
-            self.registry.keyed(id, key.as_ref(), request.cache);
-        }
-        let key = match admitted {
-            Admitted::Passed(passed) => {
-                self.registry.abandon(id);
-                live.end(passed.reply());
-                return;
-            }
-            Admitted::Run { key, note } => {
-                if let Some(note) = note {
-                    live.note(&note);
-                }
-                key
-            }
+        let Some(mut key) = self.admit(id, request, live, known) else {
+            return;
         };
+        // After the lookup, so that a cached pass never waits for memory.
+        let waited = self.wait_for_memory(id, live);
+        if self.registry.cancelled(id) {
+            let exit = self.registry.end(id, NEVER_STARTED, None);
+            live.end(Reply::exited(exit));
+            return;
+        }
+        if waited {
+            // Keyed again, like any run that waited.
+            let Some(again) = self.admit(id, request, live, None) else {
+                return;
+            };
+            key = again;
+        }
         // A worktree without a build directory may get a recycled one,
         // which must be in place before cargo starts
         // (docs/build-store.md#recycling).
@@ -1059,23 +1041,14 @@ impl Daemon {
         }
     }
 
-    /// Waits, before run `id` starts its command, while memory is below the
-    /// low watermark and another run is in flight, at most [`MEMORY_WAIT`];
-    /// whether it waited. A cancelled run stops waiting.
+    /// Waits, before run `id` starts its command, while memory holds new
+    /// runs ([`Governor::holds_runs`]) and another run is in flight; whether
+    /// it waited. A cancelled run stops waiting.
     fn wait_for_memory(&self, id: RunId, live: &Live) -> bool {
-        let mut since = None;
-        loop {
-            let waited_out = since
-                .is_some_and(|since| self.governor.clock_ms().saturating_sub(since) >= MEMORY_WAIT);
-            if self
-                .registry
-                .begin(id, self.governor.pressed() && !waited_out)
-                || self.registry.cancelled(id)
-            {
-                break;
-            }
-            if since.is_none() {
-                since = Some(self.governor.clock_ms());
+        let mut waited = false;
+        while !self.registry.begin(id, self.governor.holds_runs()) && !self.registry.cancelled(id) {
+            if !waited {
+                waited = true;
                 self.registry.set_phase(id, Phase::Memory);
                 live.note(
                     "waiting for memory: it is below the low watermark, and another run is \
@@ -1084,10 +1057,42 @@ impl Daemon {
             }
             std::thread::sleep(MEMORY_LOOK);
         }
-        if since.is_some() {
+        if waited {
             self.registry.set_phase(id, Phase::Running);
         }
-        since.is_some()
+        waited
+    }
+
+    /// Looks run `id`'s key up, `known` if it keeps one, else computed anew:
+    /// another run may have passed with the same key meanwhile. The key it
+    /// runs under; `None` when it passed already, and has ended.
+    fn admit(
+        &self,
+        id: RunId,
+        request: &RunRequest,
+        live: &Live,
+        known: Option<Key>,
+    ) -> Option<Option<Key>> {
+        let keep = known.is_some();
+        let admitted = self.results.admitted(request, known);
+        if (!keep || request.cache == crate::protocol::Cache::Refresh)
+            && let Admitted::Run { key, .. } = &admitted
+        {
+            self.registry.keyed(id, key.as_ref(), request.cache);
+        }
+        match admitted {
+            Admitted::Passed(passed) => {
+                self.registry.abandon(id);
+                live.end(passed.reply());
+                None
+            }
+            Admitted::Run { key, note } => {
+                if let Some(note) = note {
+                    live.note(&note);
+                }
+                Some(key)
+            }
+        }
     }
 
     /// Says that run `id`, which failed showing `signs` while memory was as
@@ -1101,7 +1106,7 @@ impl Daemon {
         record: &mut Recorder<'_>,
         live: &Live,
     ) {
-        if !(signs.certain || lows.pressed && (signs.allocation || signs.possible)) {
+        if !(signs.certain || lows.pressed && signs.possible) {
             return;
         }
         let line = exhaustion_line(lows);
@@ -1306,7 +1311,9 @@ impl Daemon {
             members: run.members,
             live: run.live,
             record: &mut *run.record,
-            scan: &mut *run.scan,
+            // Tests write what they like: only the build's output is looked
+            // at for signs of memory running out.
+            scan: &mut Scan::default(),
         };
         let tested = self.phase(&mut phase, &test.argv());
         self.broker.release_test_slots(run.id);
@@ -1648,7 +1655,7 @@ fn exhaustion_line(lows: Lows) -> String {
         format!(" (least available during it: {})", seen.join(", "))
     };
     format!(
-        "cargo-heli: the host ran out of commit during this run; this is not a source error \
+        "cargo-heli: {RAN_OUT} during this run; this is not a source error \
          and the artifacts are not damaged. Run it again.{seen}\n"
     )
 }

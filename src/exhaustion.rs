@@ -9,15 +9,22 @@ use crate::protocol::Channel;
 /// What a line, or a run, shows of memory running out.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Signs {
-    /// Says so by itself: a crate file that could not be mapped, or
-    /// Windows' commit limit (os error 1455, `STATUS_COMMITMENT_LIMIT`).
+    /// Says so by itself: Windows' commit limit (os error 1455,
+    /// `STATUS_COMMITMENT_LIMIT`).
     pub certain: bool,
-    /// A failed allocation: any program's, of any size.
-    pub allocation: bool,
-    /// Says so only when memory was short then: a missing sysroot metadata,
-    /// or an abort.
+    /// Says so only when memory was short then: a crate file that could not
+    /// be mapped (rustc drops the error, and a torn file may not map either),
+    /// a failed allocation (any program's, of any size; damaged metadata can
+    /// ask for an absurd one), a missing sysroot metadata, or an abort.
     pub possible: bool,
 }
+
+/// How a line says that memory ran out: Windows limits commit.
+pub const RAN_OUT: &str = if cfg!(windows) {
+    "the host ran out of commit"
+} else {
+    "the host ran out of memory"
+};
 
 /// `STATUS_COMMITMENT_LIMIT` and `STATUS_STACK_BUFFER_OVERRUN` (which
 /// `abort` raises), as Windows exit codes.
@@ -32,18 +39,13 @@ impl Signs {
     /// The signs in `text`.
     pub fn of(text: &[u8]) -> Self {
         Self {
-            certain: [
-                "os error 1455",
-                "paging file is too small",
-                "failed to mmap",
-                "0xc000012d",
-            ]
-            .iter()
-            .any(|sign| holds(text, sign.as_bytes())),
-            allocation: allocation_failed(text),
-            possible: ["only metadata stub", "0xc0000409"]
+            certain: ["os error 1455", "paging file is too small", "0xc000012d"]
                 .iter()
                 .any(|sign| holds(text, sign.as_bytes())),
+            possible: allocation_failed(text)
+                || ["failed to mmap", "only metadata stub", "0xc0000409"]
+                    .iter()
+                    .any(|sign| holds(text, sign.as_bytes())),
         }
     }
 
@@ -51,7 +53,6 @@ impl Signs {
     pub fn of_exit(code: i32) -> Self {
         Self {
             certain: cfg!(windows) && code == COMMITMENT_LIMIT,
-            allocation: false,
             possible: cfg!(windows) && code == ABORT,
         }
     }
@@ -59,27 +60,29 @@ impl Signs {
     pub fn and(self, other: Self) -> Self {
         Self {
             certain: self.certain || other.certain,
-            allocation: self.allocation || other.allocation,
             possible: self.possible || other.possible,
         }
     }
 }
 
-/// The signs in a run's output, taken as it comes.
+/// The signs in a run's stderr, taken as it comes. Its stdout is not looked
+/// at: tests and programs write there, and may quote any sign.
 #[derive(Debug, Default)]
 pub struct Scan {
     signs: Signs,
-    /// The end of each channel's output so far (stdout, stderr).
-    ends: [Vec<u8>; 2],
+    /// The end of the stderr so far.
+    end: Vec<u8>,
 }
 
 impl Scan {
     /// Takes in what the run wrote to `channel`.
     pub fn output(&mut self, channel: Channel, bytes: &[u8]) {
-        let end = &mut self.ends[usize::from(matches!(channel, Channel::Stderr))];
-        end.extend_from_slice(bytes);
-        self.signs = self.signs.and(Signs::of(end));
-        end.drain(..end.len().saturating_sub(CARRIED));
+        if !matches!(channel, Channel::Stderr) {
+            return;
+        }
+        self.end.extend_from_slice(bytes);
+        self.signs = self.signs.and(Signs::of(&self.end));
+        self.end.drain(..self.end.len().saturating_sub(CARRIED));
     }
 
     pub fn signs(&self) -> Signs {
@@ -111,7 +114,7 @@ mod tests {
     use crate::protocol::Channel;
 
     #[test]
-    fn a_sign_split_between_chunks_of_one_channel_is_seen() {
+    fn a_sign_split_between_chunks_of_stderr_is_seen() {
         let mut scan = Scan::default();
         scan.output(Channel::Stderr, b"error: The paging file (os err");
         scan.output(Channel::Stdout, b"unrelated");
@@ -120,9 +123,17 @@ mod tests {
         assert!(scan.signs().certain);
     }
 
+    /// Test output goes to stdout, and may quote any sign.
+    #[test]
+    fn stdout_shows_nothing() {
+        let mut scan = Scan::default();
+        scan.output(Channel::Stdout, b"assertion failed: (os error 1455)\n");
+        assert_eq!(scan.signs(), Signs::default());
+    }
+
     #[test]
     fn an_allocation_failure_needs_its_size() {
-        assert!(Signs::of(b"memory allocation of 8192 bytes failed").allocation);
-        assert!(!Signs::of(b"memory allocation of N bytes failed").allocation);
+        assert!(Signs::of(b"memory allocation of 8192 bytes failed").possible);
+        assert!(!Signs::of(b"memory allocation of N bytes failed").possible);
     }
 }

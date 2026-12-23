@@ -278,12 +278,14 @@ nextest's `-E`), short `-p` lists, and `--priority background` for sweeps.
     came (Win32 promises no strict order); on Unix a FIFO promises none, so
     there it is best effort, and a wait cannot be cancelled: the slot it
     takes after memory recovers goes straight back.
-  - **Admission.** While the last sample is below the low watermark, a run
+  - **Admission.** While the last sample is below the low watermark, and the
+    samples have been for less than 2 minutes, a run
     whose command has not started waits for memory if another run of the
     daemon has started and not ended (`status` shows its phase as `memory`,
     and its stderr says so). A run alone starts whatever the memory, because
     what holds it may be outside heli. A nested run, an attached client and a
-    cached pass never wait. After 10 minutes the run starts anyway.
+    cached pass never wait. Memory short for 2 minutes holds no run: what
+    keeps it so may be outside heli.
   - A run that fails showing that it could not get memory is told so, last on
     its stderr ([failure modes](failure-modes.md)).
   - Above the high watermark (the low one plus 4 GB), it returns them, all
