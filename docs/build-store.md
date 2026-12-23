@@ -210,7 +210,8 @@ worktree can leave files behind), or, outside a repository, its
 `Cargo.toml`; an **orphan** once the worktree is gone; and **unknown**
 without a manifest, as a home an older heli published is until a run
 selects it again: nothing heli knows selects it. `status` and `gc` list
-homes as `home`, and they count toward the budget.
+homes as `home`, and they count toward the budget, but for the `.crate`
+archives they share through `.crate-cache` ([worktree Cargo homes](#worktree-cargo-homes)).
 
 `cargo heli gc --dry-run` lists every directory, build and target, with its
 state, size, workspace and repository, and the victims an eviction pass
@@ -246,8 +247,13 @@ with a free-space floor F on each volume that holds one of them (`[store]
 floor_mb`). Neither has a default until that is settled
 ([open questions](architecture.md#open-questions)):
 without them, nothing is evicted. Over budget, heli evicts down to 85 % of
-B. Under the floor, it evicts on that volume until F is free there,
-counting what its trash still holds as free. It evicts what is cheapest to
+B. Under the floor, it evicts on that volume until F is free there, and then
+15 % of F more, the margin, counting what its trash still holds as free:
+stopping at F, the next build takes the volume under again, its runs move to
+another store ([placement](#placement)) and the next pass evicts again. The
+margin never takes a live workspace's directory whole, which costs a cold
+build: without anything cheaper, the pass stops at F. What is left (`left`)
+counts only what a volume is still under F. It evicts what is cheapest to
 regenerate first, oldest first within each tier (the ages are `[store]
 scratch_hours`, `unknown_hours`, `crate_hours`, `unit_hours`, `orphan_hours`,
 `idle_hours` and `dir_hours`).
@@ -281,7 +287,9 @@ come where they belong (6 first, 7 after 0, 8 after 7), so that the numbers `gc`
    directory links, unused for N h`.
 1. `incremental/<unit>` directories untouched for 24 h, oldest first across
    the store. Each unit ever built leaves one; in the example they make up
-   114 GB of one worktree.
+   114 GB of one worktree. A younger unit keeps every `s-*` session
+   directory in it: rustc drops the ones it will not reuse, those of
+   interrupted builds included, at the unit's next successful build.
 2. Orphans that no new worktree claimed within 24 h ([recycling](#recycling)), longest
    unclaimed first; and the isolated Cargo homes ([accounting](#accounting)) of
    removed worktrees unclaimed that long, and of no known worktree idle
@@ -318,8 +326,8 @@ that volume, whatever their age: first what no live workspace will miss
 (scratch copies, build directories of no known workspace, orphans whatever
 `orphan_hours`), longest unused first; then the live directories' units,
 `incremental/` and tool caches; last the live directories whole, longest
-idle first, until F is free. Such a victim serves the floor only, never
-the budget; `gc` marks it `floor` in its JSON, its reason ends with
+idle first, until F is free: the margin takes none of them whole. Such a
+victim serves the floor only, never the budget; `gc` marks it `floor` in its JSON, its reason ends with
 `<volume> under its floor`, and so does the event log's `evict` event
 (#132, #134).
 
@@ -1280,8 +1288,15 @@ links in `<state>/h/.crate-cache/` (#131): when a new isolated home is
 staged, heli harvests `.crate` files from existing non-busy homes of that
 original home and hard-links them into the staged home's `registry/cache/`
 before atomic publication, keeping `registry/src`, `registry/index`, `git/`
-and Cargo's package-cache locks private to each worktree. Eviction prunes
-cached `.crate` files that no home links anymore after `crate_hours` (24 h).
+and Cargo's package-cache locks private to each worktree. Only an archive
+its home has unpacked (`registry/src/<registry>/<crate>/.cargo-ok`) is
+harvested, so a download cut short is not passed on; a bad archive cached
+by heli 0.0.11 or earlier is cleared by deleting `.crate-cache`. A shared archive
+(a `.crate` with more than one link) counts in no home's size, since
+retiring a home frees none of it; the archives are therefore outside B.
+Eviction prunes a cached `.crate` file once no home has linked it for
+`crate_hours` (24 h): each pass notes the archives a home still links in an
+empty `<name>.linked` beside them, before it retires any home.
 
 Acceptance must exercise the public CLI with two actual Git worktrees and
 a localhost registry: delay A's real download and observe B's build-script

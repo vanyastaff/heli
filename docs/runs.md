@@ -800,9 +800,11 @@ failed tests.
 - `--failed` reruns only the tests that failed, read from the record as the
   runner printed them, in any output mode (colours dropped):
   - **nextest**: its status lines on stderr, `FAIL [ 0.012s] (1/3)
-    <binary-id> <test>`, also `TIMEOUT`, `ABORT`, a signal (`SIGSEGV`) or
-    a retry's last word (`TRY 2 FAIL`), unless a later `PASS` or `FLAKY`
-    line takes the test back. The rerun adds one filterset that names each
+    <binary-id> <test>`, also `TIMEOUT`, `ABORT`, `EXECFAIL`, `LEAK-FAIL`,
+    `FLKY-FL`, a signal (`SIGSEGV`), any of them `+ LEAK`, or a try's
+    status (`TRY 2 FAIL`, and the short ones: `TMT`, `XFAIL`, `LKFAIL`,
+    `FL+LK`), unless a later `PASS`, `FLAKY`, `LEAK` or `TIMEOUT-PASS` line
+    takes the test back. The rerun adds one filterset that names each
     test exactly: `-E '(binary_id(=b) & test(=t)) | …'`.
   - **libtest**: each test binary's list of names after `failures:` on
     stdout, which libtest prints before the binary's summary, and the line

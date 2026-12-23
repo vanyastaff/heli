@@ -4,10 +4,13 @@
 //! - **nextest** ([`nextest`]): its status lines on stderr, `FAIL [ 0.012s]
 //!   (1/3) <binary-id> <test>`, right-aligned to 12 columns, with or
 //!   without the counter. A test fails with `FAIL`, `TIMEOUT`, `ABORT`,
-//!   `EXECFAIL`, `LEAK-FAIL` or a signal (`SIGSEGV`), also as the last word
-//!   of a retry's status (`TRY 2 FAIL`); a later `PASS` or `FLAKY` line
-//!   for it (a retry that passed) takes it back. nextest prints a failure
-//!   again after its summary: each test counts once.
+//!   `EXECFAIL`, `LEAK-FAIL` (each also with `+ LEAK`, a failure that
+//!   leaked too), `FLKY-FL` (flaky, and counted as failed) or a signal
+//!   (`SIGSEGV`), also in a try's status (`TRY 2 FAIL`), where nextest
+//!   writes some short: `TMT` for `TIMEOUT`, `XFAIL`, `LKFAIL`, `FL+LK`.
+//!   A later `PASS`, `FLAKY`, `LEAK` or `TIMEOUT-PASS` line for it (a retry
+//!   that passed) takes it back. nextest prints a failure again after its
+//!   summary: each test counts once.
 //! - **libtest** ([`libtest`]): on stdout, each test binary's output, from
 //!   `running N tests`, with its list of failures, `failures:` then a line
 //!   per test indented by 4 spaces, before the binary's summary (`test
@@ -56,44 +59,29 @@ pub struct Target {
 
 /// The failed tests of a nextest run, in the order they first failed.
 pub fn nextest(lines: impl Iterator<Item = io::Result<Line>>) -> io::Result<Vec<NextestTest>> {
-    let mut tests: Vec<(NextestTest, bool)> = Vec::new();
-    for line in lines {
-        let line = line?;
-        if line.channel != Channel::Stderr {
-            continue;
-        }
-        let text = plain(&line);
-        let Some((status, test)) = nextest_status(&text) else {
-            continue;
-        };
-        let words: Vec<&str> = status.split_whitespace().collect();
-        let failed = if words.iter().any(|word| matches!(*word, "PASS" | "FLAKY")) {
-            false
-        } else if words.last().is_some_and(|last| {
-            matches!(
-                *last,
-                "FAIL" | "TIMEOUT" | "ABORT" | "EXECFAIL" | "LEAK-FAIL"
-            ) || last.starts_with("SIG")
-        }) {
-            true
-        } else {
-            continue;
-        };
-        match tests.iter_mut().find(|(known, _)| *known == test) {
-            Some((_, verdict)) => *verdict = failed,
-            None => tests.push((test, failed)),
-        }
-    }
-    Ok(tests
-        .into_iter()
-        .filter_map(|(test, failed)| failed.then_some(test))
-        .collect())
+    marked(lines, |verdict| match verdict {
+        Verdict::Passed => Some(false),
+        Verdict::Failed | Verdict::TimedOut => Some(true),
+    })
 }
 
 /// The tests of a nextest run that its slow-timeout killed and no retry
 /// passed, in the order they first timed out (docs/host-pool.md#saturation).
 pub fn nextest_timeouts(
     lines: impl Iterator<Item = io::Result<Line>>,
+) -> io::Result<Vec<NextestTest>> {
+    marked(lines, |verdict| match verdict {
+        Verdict::Passed => Some(false),
+        Verdict::TimedOut => Some(true),
+        Verdict::Failed => None,
+    })
+}
+
+/// The tests whose latest status line that `mark` judges it marks, in the
+/// order they were first judged.
+fn marked(
+    lines: impl Iterator<Item = io::Result<Line>>,
+    mark: impl Fn(Verdict) -> Option<bool>,
 ) -> io::Result<Vec<NextestTest>> {
     let mut tests: Vec<(NextestTest, bool)> = Vec::new();
     for line in lines {
@@ -105,23 +93,46 @@ pub fn nextest_timeouts(
         let Some((status, test)) = nextest_status(&text) else {
             continue;
         };
-        let words: Vec<&str> = status.split_whitespace().collect();
-        let timed_out = if words.iter().any(|word| matches!(*word, "PASS" | "FLAKY")) {
-            false
-        } else if words.last() == Some(&"TIMEOUT") {
-            true
-        } else {
+        let Some(marks) = verdict(status).and_then(&mark) else {
             continue;
         };
         match tests.iter_mut().find(|(known, _)| *known == test) {
-            Some((_, verdict)) => *verdict = timed_out,
-            None => tests.push((test, timed_out)),
+            Some((_, known)) => *known = marks,
+            None => tests.push((test, marks)),
         }
     }
     Ok(tests
         .into_iter()
-        .filter_map(|(test, timed_out)| timed_out.then_some(test))
+        .filter_map(|(test, marks)| marks.then_some(test))
         .collect())
+}
+
+/// What a status of nextest's says about its test.
+#[derive(Debug, Clone, Copy)]
+enum Verdict {
+    Passed,
+    Failed,
+    TimedOut,
+}
+
+/// The verdict of a status, a test's final one (`FAIL`, `FAIL + LEAK`,
+/// `FLAKY 2/3`) or a try's, which nextest writes short (`TRY 2 TMT`).
+/// `None` for one that decides nothing (`SLOW`, `TRY 1 TRMNTG`).
+fn verdict(status: &str) -> Option<Verdict> {
+    let status = status.trim();
+    let status = match status.strip_prefix("TRY ") {
+        Some(tried) => tried.split_once(' ')?.1.trim_start(),
+        None => status,
+    };
+    let status = status.strip_suffix(" + LEAK").unwrap_or(status);
+    match status.split_whitespace().next()? {
+        "PASS" | "FLAKY" | "LEAK" | "TIMEOUT-PASS" | "TMPASS" => Some(Verdict::Passed),
+        "TIMEOUT" | "TMT" => Some(Verdict::TimedOut),
+        "FAIL" | "FL+LK" | "FLKY-FL" | "ABORT" | "EXECFAIL" | "XFAIL" | "LEAK-FAIL" | "LKFAIL" => {
+            Some(Verdict::Failed)
+        }
+        other => other.starts_with("SIG").then_some(Verdict::Failed),
+    }
 }
 
 /// A status line of nextest's about a test: its status (`FAIL`, `TRY 2
@@ -131,7 +142,7 @@ fn nextest_status(line: &str) -> Option<(&str, NextestTest)> {
     let trimmed = line.trim_start();
     let indent = line.len() - trimmed.len();
     let (status, rest) = trimmed.split_once(" [")?;
-    let status_word = |c: char| c.is_ascii_alphanumeric() || matches!(c, ' ' | '-' | '/');
+    let status_word = |c: char| c.is_ascii_alphanumeric() || matches!(c, ' ' | '-' | '/' | '+');
     if status.is_empty()
         || !status.chars().all(status_word)
         || (indent > 0 && indent + status.len() != 12)
@@ -148,7 +159,7 @@ fn nextest_status(line: &str) -> Option<(&str, NextestTest)> {
             let (counter, rest) = counted.split_once(") ")?;
             if !counter
                 .chars()
-                .all(|c| c.is_ascii_digit() || matches!(c, '/' | ' '))
+                .all(|c| c.is_ascii_digit() || matches!(c, '/' | ' ' | '─'))
             {
                 return None;
             }
@@ -424,6 +435,60 @@ error: test run failed
                 test("tests-mixed", "tests::fails"),
                 test("many-tests::bin/x", "g1::t2"),
                 test("many-tests", "g3::t4"),
+            ]
+        );
+    }
+
+    /// With retries on, nextest writes a try's status short: `TMT` for a
+    /// timeout, `LKFAIL` for a leak that fails, `FL+LK` for a failure that
+    /// also leaked. Captured from nextest 0.9.146.
+    #[test]
+    fn retried_tries_print_short_statuses() {
+        let stderr = "\
+  TRY 1 FAIL [   0.030s] (───) app tests::fails
+   TRY 1 TMT [   1.058s] (───) app tests::hangs
+TRY 1 LKFAIL [   0.337s] (───) app tests::leaks
+ TRY 1 FL+LK [   0.322s] (───) app tests::fails_and_leaks
+TRY 1 TRMNTG [>  1.000s] (───) app tests::slow
+TIMEOUT-PASS [   1.012s] (1/6) app tests::slow
+  TRY 2 FAIL [   0.030s] (2/6) app tests::fails
+TRY 2 LKFAIL [   0.337s] (3/6) app tests::leaks
+ TRY 2 FL+LK [   0.322s] (4/6) app tests::fails_and_leaks
+   TRY 2 TMT [   1.016s] (5/6) app tests::hangs
+   TRY 1 TMT [   1.016s] (───) app tests::recovers
+  TRY 2 LEAK [   0.016s] (6/6) app tests::recovers
+";
+        let failed = nextest(lines(&[(Channel::Stderr, stderr)])).unwrap();
+        assert_eq!(
+            failed,
+            [
+                test("app", "tests::fails"),
+                test("app", "tests::hangs"),
+                test("app", "tests::leaks"),
+                test("app", "tests::fails_and_leaks"),
+            ]
+        );
+        let timeouts = nextest_timeouts(lines(&[(Channel::Stderr, stderr)])).unwrap();
+        assert_eq!(timeouts, [test("app", "tests::hangs")]);
+    }
+
+    /// Without retries, a failure that also leaked reads `FAIL + LEAK`; a
+    /// flaky test the project counts as failed reads `FLKY-FL`, after the
+    /// line of the try that passed.
+    #[test]
+    fn leaked_and_flaky_failures_count() {
+        let stderr = "\
+ FAIL + LEAK [   0.339s] (1/2) app tests::fails_and_leaks
+  TRY 1 FAIL [   0.013s] (───) app flaky::flaky
+  TRY 2 PASS [   0.011s] (2/2) app flaky::flaky
+ FLKY-FL 2/2 [   0.011s] (2/2) app flaky::flaky
+";
+        let failed = nextest(lines(&[(Channel::Stderr, stderr)])).unwrap();
+        assert_eq!(
+            failed,
+            [
+                test("app", "tests::fails_and_leaks"),
+                test("app", "flaky::flaky"),
             ]
         );
     }

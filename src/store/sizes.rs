@@ -154,7 +154,11 @@ pub fn scan(root: &Path, tool_caches: &[String]) -> Sizes {
             if kind.is_dir() {
                 pending.push((entry.path(), place));
             } else if kind.is_file() {
-                let bytes = entry.metadata().map_or(0, |metadata| metadata.len());
+                let bytes = if super::home::shared_archive(&entry.path()) {
+                    0
+                } else {
+                    entry.metadata().map_or(0, |metadata| metadata.len())
+                };
                 let category = match place.err().unwrap_or(Category::Other) {
                     Category::Outputs if is_script_program(&entry.file_name()) => {
                         Category::BuildScripts
