@@ -78,8 +78,9 @@ are whole seconds since 1970 (UTC); `status` never starts a daemon.
   top-up"): `since` (seconds since 1970), `slots` missing, `holders` (other
   processes holding the pool; `null` when that cannot be known), `excluded`
   (those heli knows hold no slot) and `direct_runs`. Slots a running bare
-  cargo holds show here too. Absent while none are missing. The text form
-  adds a line under `pool`;
+  cargo holds show here too; those a retiring daemon holds for its runs do
+  not (`direct_runs` is `true` when one cannot tell how many it holds).
+  Absent while none are missing. The text form adds a line under `pool`;
 - `external_slots`: the host-pool slots in use that no heli daemon took (bare
   cargos, other jobserver clients, lost slots), shown on the `pool` line as
   `(2 external)`. Absent when there are none, or when they cannot be told

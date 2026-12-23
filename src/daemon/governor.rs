@@ -105,8 +105,11 @@ impl Governor {
     /// Governs `pool` until the daemon exits or hands over (`handed_over`),
     /// recording what it does in `events`, and its errors in `log`. `lent`
     /// tells the slots lent to run pools (Σ lent), `direct_runs` whether
-    /// any open run draws directly from the host pool, and `known_holders`
-    /// the processes that hold the pool for no slot of their own.
+    /// any open run draws directly from the host pool, `known_holders` the
+    /// processes that hold the pool for no slot of their own, and
+    /// `held_elsewhere` the slots retiring daemons hold for their runs
+    /// (`None` when one of them cannot tell), which `status` does not show
+    /// as missing.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn run(
         &self,
@@ -116,6 +119,7 @@ impl Governor {
         lent: impl Fn() -> u32,
         direct_runs: impl Fn() -> bool,
         known_holders: impl Fn() -> Vec<u32>,
+        held_elsewhere: impl Fn() -> Option<u32>,
         handed_over: &std::sync::atomic::AtomicBool,
     ) -> ! {
         let started = Instant::now();
@@ -147,7 +151,19 @@ impl Governor {
                 }
                 let now_held = look(pool, &direct_runs, &known_holders);
                 quiet_since = now_held.quiet().then(|| quiet_since.unwrap_or(now));
-                self.note_blocked(pool.unaccounted(&lent), now_held);
+                // Read for `status` only: a retiring daemon rewrites its
+                // figure after its slots have moved, so the drain and the
+                // top-up do not go by it.
+                let elsewhere = held_elsewhere();
+                let short =
+                    pool.unaccounted(|| lent().saturating_add(elsewhere.unwrap_or_default()));
+                self.note_blocked(
+                    short,
+                    Look {
+                        direct_runs: now_held.direct_runs || elsewhere.is_none(),
+                        ..now_held
+                    },
+                );
                 if quiet_since.is_some_and(|since| now.saturating_sub(since) >= QUIET) {
                     // Quiet again once the free slots are counted: a cargo
                     // that started since the look above may have taken some.

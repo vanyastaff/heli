@@ -211,6 +211,10 @@ pub fn main() -> ! {
             let daemon = Arc::clone(&daemon);
             move || daemon.known_holders()
         };
+        let held_elsewhere = {
+            let retiring_dir = locations.retiring_dir();
+            move || held_slots_of(&retiring::live(&retiring_dir))
+        };
         std::thread::spawn(move || {
             daemon.governor.run(
                 &daemon.pool,
@@ -219,6 +223,7 @@ pub fn main() -> ! {
                 lent,
                 direct_runs,
                 known_holders,
+                held_elsewhere,
                 &daemon.handed_over,
             )
         });
@@ -369,6 +374,12 @@ fn runs_of_retiring(dir: &Path) -> Vec<u64> {
         .filter_map(|(_, run)| run.id.parse::<RunId>().ok())
         .map(|run| run.number())
         .collect()
+}
+
+/// The host-pool slots the retiring daemons of `records` hold for their
+/// runs; `None` when one of them does not say.
+fn held_slots_of(records: &[retiring::Record]) -> Option<u32> {
+    records.iter().map(|daemon| daemon.held_slots).sum()
 }
 
 /// Opens the host pool, of the size configured, or exits with failure.
@@ -1268,10 +1279,7 @@ impl Daemon {
         if self.broker.has_direct_runs() {
             return None;
         }
-        let elsewhere = retiring
-            .iter()
-            .map(|daemon| daemon.held_slots)
-            .sum::<Option<u32>>()?;
+        let elsewhere = held_slots_of(retiring)?;
         Some(
             self.pool
                 .unaccounted(|| self.broker.lent().saturating_add(elsewhere)),

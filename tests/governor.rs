@@ -110,8 +110,9 @@ fn wait_for_sample(fixture: &Fixture, available_mb: u64) -> Value {
 }
 
 /// A heli run in flight, waiting for its gate, until dropped. Its slots are
-/// lent to it, so a top-up never gives them back. Idle, it holds its command slot and one free token in its run pool
-/// (docs/host-pool.md, "Run pools"), which the host pool counts in use.
+/// lent to it, so a top-up never gives them back. Idle, it holds its command
+/// slot and one free token in its run pool (docs/host-pool.md, "Run pools"),
+/// which the host pool counts in use.
 struct InFlight {
     run: Option<Child>,
     gate: std::path::PathBuf,
@@ -530,6 +531,10 @@ fn slots_of_a_retiring_daemon_are_not_external() {
     );
     assert_eq!(status["pool"], pool(3, 1, 0, 2), "{status}");
     assert!(status["external_slots"].is_null(), "{status}");
+    // Nor are they missing: the governor shows its figures once it has
+    // sampled.
+    let status = fixture.wait_for_status("a sample", |status| !status["memory"].is_null());
+    assert!(status["top_up_blocked"].is_null(), "{status}");
 
     // A slot a bare process holds is external.
     let bare = jobserver::Client::open(&fixture.pool());
@@ -888,7 +893,6 @@ fn a_top_up_ignores_the_cargo_that_runs_cargo_heli() {
     let (status, _) = sample_until(&fixture, "the top-up", 40_010, |status| {
         status["pool"]["free"] != 0
     });
-    eprintln!("{}", fixture.daemon_log());
     assert!(!support::runs(&status).is_empty(), "the build is in flight");
     std::fs::write(&gate, "").expect("open the gate");
     assert_success(&run.wait_with_output().expect("wait"), "cargo heli build");
