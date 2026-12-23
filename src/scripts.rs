@@ -351,20 +351,22 @@ impl Run {
 
     /// The digest of what is at `path`: a file's content, or for a
     /// directory the names and contents of everything in it; `None` where
-    /// there is nothing. A text file that names `OUT_DIR` or the build
-    /// directory is digested with the placeholder, as it is kept, so that
-    /// the same output of two build directories has one digest. An error
-    /// for a link, or more than [`LIMIT`] bytes.
+    /// there is nothing. A text file, `path` itself or one in it, that
+    /// names `OUT_DIR` or the build directory is digested with the
+    /// placeholder, as it is kept, so that the same output of two build
+    /// directories has one digest. An error for a link, or more than
+    /// [`LIMIT`] bytes.
     fn content(&self, path: &Path) -> std::io::Result<Option<String>> {
-        let kind = match fs::metadata(path) {
+        let kind = match fs::symlink_metadata(path) {
             Ok(meta) => meta,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(error),
         };
-        if !kind.is_dir() {
-            return crates::digest_of(path)
-                .map(Some)
-                .ok_or_else(|| std::io::Error::other("a file cannot be read"));
+        if kind.is_symlink() {
+            return Err(std::io::Error::other(format!(
+                "{} is a link",
+                path.display()
+            )));
         }
         let mut hasher = blake3::Hasher::new();
         let mut total = 0;
@@ -372,12 +374,21 @@ impl Run {
             hasher.update(&(bytes.len() as u64).to_le_bytes());
             hasher.update(bytes);
         };
-        for (below, name) in files_in(path)? {
-            let file = path.join(below);
+        let (prefix, files) = if kind.is_dir() {
+            let files = files_in(path)?
+                .into_iter()
+                .map(|(below, name)| (path.join(below), name))
+                .collect();
+            ("dir:", files)
+        } else {
+            // Its name is in the variable's value, which the key holds.
+            ("", vec![(path.to_path_buf(), String::new())])
+        };
+        for (file, name) in files {
             let length = fs::metadata(&file)?.len();
             total += length;
             if total > LIMIT {
-                return Err(std::io::Error::other("the directory is too large"));
+                return Err(std::io::Error::other("there is too much in it"));
             }
             add(name.as_bytes());
             if length <= TEXT_LIMIT {
@@ -393,7 +404,7 @@ impl Run {
                 add(digest.as_bytes());
             }
         }
-        Ok(Some(format!("dir:{}", hasher.finalize().to_hex())))
+        Ok(Some(format!("{prefix}{}", hasher.finalize().to_hex())))
     }
 
     /// The paths that differ from one build directory to the next, in
@@ -993,6 +1004,30 @@ mod tests {
             "RUSTC_WRAPPER",
         ] {
             assert!(!keyed(name), "{name}");
+        }
+    }
+
+    /// A `DEP_*` value may name one file: its text is digested as that of
+    /// a file in a named directory is, the same in every build directory.
+    #[test]
+    fn a_file_a_dependency_names_is_digested_with_placeholders() {
+        let dir = crate::test_tmp::tempdir();
+        let content = |name: &str| {
+            let build = dir.path().join(name);
+            let out = build.join("out");
+            fs::create_dir_all(&out).unwrap();
+            let file = out.join("foo.pc");
+            fs::write(&file, format!("prefix={}\n", out.display())).unwrap();
+            run_in(&build).content(&file).expect("a digest")
+        };
+        assert_eq!(content("first"), content("second"));
+
+        #[cfg(unix)]
+        {
+            let build = dir.path().join("first");
+            let link = build.join("out").join("link.pc");
+            std::os::unix::fs::symlink("foo.pc", &link).unwrap();
+            assert!(run_in(&build).content(&link).is_err());
         }
     }
 
