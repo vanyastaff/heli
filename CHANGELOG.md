@@ -69,6 +69,10 @@ Fixes from a review of 0.0.7–0.0.11. After upgrading, run
   deadline expired" and ran its command itself, beside the daemon's runs.
   The daemon now acknowledges a run as soon as it has read it, before it
   admits it; a daemon that says nothing still gets 5 s.
+- **"got a command slot after 0.1s" with every slot free.** On a loaded
+  host an exec whose slot was free still took 0.1 s or more to be handed
+  it, and said so as if it had waited in line. The line, and the
+  `command-slot` event, now come only after a wait in line.
 - **Memory counted as always short on small machines.** The default low
   watermark was at least 6 GB whatever the RAM, so on 8 or 16 GB (and a
   7 GB CI runner) slots were withheld and runs held from the first sample.

@@ -142,8 +142,9 @@ drains and evictions, and `cargo heli gc --dry-run`.
 - `out-of-commit`, when a run failed for want of memory
   ([failure modes](failure-modes.md)): `run`, and the least `available` and
   `commit_available` (bytes, `null` without a figure) sampled while it ran;
-- `command-slot`, when an explicit exec waited at least 100 ms for its one
-  command slot, or ran without one after 5 s: `run`, `acquired` and `wait_ms`;
+- `command-slot`, when an explicit exec waited in line at least 100 ms for
+  its one command slot (none was free when it asked), or ran without one
+  after 5 s: `run`, `acquired` and `wait_ms`;
 - `loans`, when a run ends: `run`, `loans` (slots lent to its run pool),
   `taken_back` (slots the broker took back while it had work pending),
   `most` (the most slots it was seen using), `wait_median_ms` and

@@ -74,7 +74,7 @@ use crate::config::Config;
 use crate::exhaustion::{RAN_OUT, Scan, Signs};
 use crate::ipc::{self, Stream};
 use crate::locations::Locations;
-use crate::pool::broker::{Broker, Loans};
+use crate::pool::broker::{Broker, CommandSlotTaken, Loans};
 use crate::pool::{self, Pool};
 use crate::protocol::{self, CancelRequest, Channel, LogRequest, Reply, Request, RunRequest, Text};
 use crate::runlog::{self, Limits, Recorder, RunLog};
@@ -1178,16 +1178,17 @@ impl Daemon {
         }
         let waiting = Instant::now();
         self.registry.set_phase(id, Phase::Waiting);
-        let acquired = self
+        let taken = self
             .broker
             .take_command_slot(id, EXEC_SLOT_WAIT, || self.registry.cancelled(id));
+        let acquired = taken.acquired();
         self.registry.set_phase(id, Phase::Running);
         // Cancelled meanwhile: it starts nothing, with or without a slot.
         if self.registry.cancelled(id) {
             return acquired;
         }
         let waited = waiting.elapsed();
-        if waited >= EXEC_WAIT_NOTICE || !acquired {
+        if let Some(header) = exec_slot_header(id, taken, waited) {
             self.events.record(
                 "command-slot",
                 serde_json::json!({
@@ -1196,8 +1197,6 @@ impl Daemon {
                     "wait_ms": waited.as_millis(),
                 }),
             );
-        }
-        if let Some(header) = exec_slot_header(id, acquired, waited) {
             let recorded = record.output(Channel::Stderr, header.as_bytes());
             live.append(Channel::Stderr, header.into_bytes(), recorded);
         }
@@ -1703,18 +1702,20 @@ fn test_slots_wanted(asked: Option<u32>, share: f64) -> u32 {
 }
 
 /// The exec's command-slot acquisition, when it was visible to the user, or
-/// its fallback without one after the bounded wait.
-fn exec_slot_header(id: RunId, acquired: bool, waited: Duration) -> Option<String> {
+/// its fallback without one after the bounded wait. A slot that was free
+/// is no wait, however long `waited` was on a loaded host: the line said
+/// "got a command slot after 0.1s" with every slot free.
+fn exec_slot_header(id: RunId, taken: CommandSlotTaken, waited: Duration) -> Option<String> {
     let waited_s = waited.as_secs_f64();
-    match (acquired, waited >= EXEC_WAIT_NOTICE) {
-        (true, true) => Some(format!(
+    match taken {
+        CommandSlotTaken::AfterWaiting if waited >= EXEC_WAIT_NOTICE => Some(format!(
             "cargo-heli: {id}: got a command slot after {waited_s:.1}s\n"
         )),
-        (false, _) => Some(format!(
+        CommandSlotTaken::Without => Some(format!(
             "cargo-heli: {id}: no command slot after {waited_s:.1}s; running without one \
              (cargo heli status shows the other runs)\n"
         )),
-        (true, false) => None,
+        CommandSlotTaken::AtOnce | CommandSlotTaken::AfterWaiting => None,
     }
 }
 
@@ -1877,6 +1878,40 @@ impl Log {
             let mut file = file.lock().unwrap_or_else(PoisonError::into_inner);
             let _ = writeln!(file, "{} [{}] {line}", clock::now(), std::process::id());
         }
+    }
+}
+
+#[cfg(test)]
+mod command_slot_tests {
+    use std::time::Duration;
+
+    use super::exec_slot_header;
+    use crate::pool::broker::CommandSlotTaken;
+    use crate::run_id::RunId;
+
+    /// Only a wait in line is shown: a slot taken at once is no wait, even
+    /// on a host that took a second to get to it.
+    #[test]
+    fn only_a_wait_in_line_is_shown() {
+        let id = RunId::new(7);
+        let second = Duration::from_secs(1);
+        assert_eq!(exec_slot_header(id, CommandSlotTaken::AtOnce, second), None);
+        assert_eq!(
+            exec_slot_header(
+                id,
+                CommandSlotTaken::AfterWaiting,
+                Duration::from_millis(50)
+            ),
+            None
+        );
+        assert_eq!(
+            exec_slot_header(id, CommandSlotTaken::AfterWaiting, second).as_deref(),
+            Some("cargo-heli: r7: got a command slot after 1.0s\n")
+        );
+        assert!(
+            exec_slot_header(id, CommandSlotTaken::Without, 5 * second)
+                .is_some_and(|line| line.contains("no command slot after 5.0s"))
+        );
     }
 }
 

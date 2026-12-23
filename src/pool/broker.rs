@@ -90,6 +90,25 @@ use crate::run_id::RunId;
 /// How often the broker looks at the pools.
 pub const TICK: Duration = Duration::from_millis(20);
 
+/// How [`Broker::take_command_slot`] ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CommandSlotTaken {
+    /// A slot was free: the exec waited for none, however long the call took
+    /// on a loaded host.
+    AtOnce,
+    /// None was free when asked: the exec waited in line for one.
+    AfterWaiting,
+    /// None came within the wait, or the run was cancelled or is gone.
+    Without,
+}
+
+impl CommandSlotTaken {
+    /// Whether the exec holds a command slot.
+    pub fn acquired(self) -> bool {
+        self != Self::Without
+    }
+}
+
 /// How many waits for a lent slot a run's [`Loans`] keeps, for the median.
 const KEPT_WAITS: usize = 1 << 16;
 
@@ -405,26 +424,28 @@ impl Broker {
         id: RunId,
         within: Duration,
         cancelled: impl Fn() -> bool,
-    ) -> bool {
+    ) -> CommandSlotTaken {
         let deadline = Instant::now() + within;
         let mut state = self.lock();
         if let Some(run) = state.runs.get_mut(&id) {
             run.command = CommandSlot::Wanted;
         }
         self.balance(&mut state);
+        let mut taken = CommandSlotTaken::AtOnce;
         loop {
             let Some(run) = state.runs.get_mut(&id) else {
-                return false;
+                return CommandSlotTaken::Without;
             };
             if run.command == CommandSlot::Held {
-                return true;
+                return taken;
             }
             if Instant::now() >= deadline || cancelled() {
                 // Without a slot of its own it has none to lend a child.
                 run.command = CommandSlot::No;
                 run.covers = false;
-                return false;
+                return CommandSlotTaken::Without;
             }
+            taken = CommandSlotTaken::AfterWaiting;
             state = self.wait_until(state, deadline);
         }
     }
@@ -1094,7 +1115,7 @@ mod tests {
     use std::sync::atomic::{AtomicU32, Ordering};
     use std::time::{Duration, Instant};
 
-    use super::{Broker, Pool, Run, RunPool, State, yields};
+    use super::{Broker, CommandSlotTaken, Pool, Run, RunPool, State, yields};
     use crate::priority::Priority::{self, Background, Interactive, Normal};
     use crate::run_id::RunId;
 
@@ -1166,6 +1187,37 @@ mod tests {
         assert!(on_run(&|pool| pool.give().unwrap()));
         std::thread::sleep(Duration::from_millis(500));
         assert_eq!(host.free().unwrap(), 0, "a second slot came back");
+    }
+
+    /// A command slot from a free host slot is taken at once; with none
+    /// free, the exec waits in line, and it gets one once a slot is back.
+    #[test]
+    fn a_command_slot_is_taken_at_once_or_after_waiting() {
+        let dir = crate::test_tmp::tempdir();
+        let name = if cfg!(windows) {
+            std::ffi::OsString::from(format!("heli-command-test-{}", std::process::id()))
+        } else {
+            dir.path().join("pool").into_os_string()
+        };
+        let host = Arc::new(Pool::open(&name, 1).unwrap().0);
+        let broker = Broker::start(Arc::clone(&host), Box::new(|_| {}));
+        let (first, second) = (RunId::new(1), RunId::new(2));
+        broker.open(first, Normal);
+        broker.open(second, Normal);
+        assert_eq!(
+            broker.take_command_slot(first, Duration::ZERO, || false),
+            CommandSlotTaken::AtOnce
+        );
+        let waiter = {
+            let broker = Arc::clone(&broker);
+            std::thread::spawn(move || {
+                broker.take_command_slot(second, Duration::from_secs(10), || false)
+            })
+        };
+        std::thread::sleep(Duration::from_millis(200));
+        broker.close(first);
+        assert_eq!(waiter.join().unwrap(), CommandSlotTaken::AfterWaiting);
+        broker.close(second);
     }
 
     fn until(done: impl Fn() -> bool) {
