@@ -281,7 +281,9 @@ come where they belong (6 first, 7 after 0, 8 after 7), so that the numbers `gc`
    directory links, unused for N h`.
 1. `incremental/<unit>` directories untouched for 24 h, oldest first across
    the store. Each unit ever built leaves one; in the example they make up
-   114 GB of one worktree.
+   114 GB of one worktree. A younger unit keeps every `s-*` session
+   directory in it: rustc drops the ones it will not reuse, those of
+   interrupted builds included, at the unit's next build.
 2. Orphans that no new worktree claimed within 24 h ([recycling](#recycling)), longest
    unclaimed first; and the isolated Cargo homes ([accounting](#accounting)) of
    removed worktrees unclaimed that long, and of no known worktree idle
