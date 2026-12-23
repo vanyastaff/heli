@@ -25,6 +25,14 @@ are whole seconds since 1970 (UTC); `status` never starts a daemon.
   `null` when none answers;
 - `pool`: `slots`, `free`, `withheld`, `in_use` (`slots − free − withheld`,
   never below 0), or `null` when no daemon answers;
+- `external_slots`: the slots in use that the daemon did not lend and no
+  run of a retiring daemon holds, absent when there are none; the text form
+  ends the `pool` line with `(<N> external)`. Something outside the daemon
+  holds them: a bare `cargo` or another jobserver client of the host pool, or
+  a process that died without returning them, which the
+  [top-up](host-pool.md) recovers once nothing else holds the pool. It is a
+  hint, not a count of one kind: a run that draws from the host pool directly,
+  having no run pool of its own, is counted there too;
 - `saturation`: what the broker counts of the pool's [saturation](host-pool.md#saturation):
   `active_runs`, `waiting_runs` (0 while the pool is not saturated),
   `saturated_s` (how long it has been, `null` while it is not),
