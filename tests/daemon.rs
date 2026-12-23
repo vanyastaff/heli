@@ -209,7 +209,7 @@ fn many_calls_at_once_all_reach_the_daemon() {
             assert_success(&output, "cargo heli exec");
             assert_eq!(text(&output.stdout), format!("arg: \"{index}\"\n"));
             assert_eq!(
-                support::without_footer_or_slot_note(&output.stderr),
+                support::without_footer(&output.stderr),
                 "echo-args: stderr\n",
                 "call {index} {wave} ran through the daemon"
             );
@@ -808,7 +808,7 @@ fn a_call_waits_past_5_s_for_a_daemon_slow_to_take_the_run() {
         .expect("run heli");
     assert_success(&output, "cargo heli exec");
     assert_eq!(
-        support::without_footer_or_slot_note(&output.stderr),
+        support::without_footer(&output.stderr),
         "echo-args: stderr\n",
         "ran through the daemon, with no fallback warning"
     );
