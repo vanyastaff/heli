@@ -616,6 +616,9 @@ impl Run {
     /// Keeps the run that printed `stdout` and `stderr` and left `OUT_DIR`
     /// as it is, among those of `key`.
     fn keep(&self, key: &str, stdout: &[u8], stderr: &[u8]) -> std::io::Result<()> {
+        if let Some(why) = self.local.as_ref().and_then(crates::Members::unpublishable) {
+            return Err(std::io::Error::other(why));
+        }
         let text = String::from_utf8_lossy(stdout);
         let env = self.named_variables(&text);
         let read = self.named_files(&text)?;
@@ -1232,6 +1235,7 @@ mod tests {
         run.local = Some(crates::Members {
             root: root.clone().into_os_string(),
             tree: "tree".to_owned(),
+            stamp: None,
         });
         fs::create_dir_all(run.package.join("proto")).unwrap();
         fs::create_dir_all(root.join(".git")).unwrap();

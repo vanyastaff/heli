@@ -76,6 +76,12 @@ pub const ROOT_VAR: &str = "HELI_SHARED_ROOT";
 /// whose files are the same (`daemon::key::Snapshot`). The daemon sets it.
 pub const TREE_VAR: &str = "HELI_SHARED_TREE";
 
+/// The [`Stamp`] of the sources such a run builds, where they are all
+/// committed: its digest, and the directories it covers. The daemon sets
+/// them.
+pub const STAMP_VAR: &str = "HELI_SHARED_STAMP";
+pub const STAMPED_VAR: &str = "HELI_SHARED_STAMPED";
+
 /// The file, in [`DIR`], with a line for what the wrapper did with each
 /// compilation it shares: `<unix seconds> <what> <crate> [why]`.
 const LOG: &str = "log";
@@ -102,17 +108,143 @@ pub struct Members {
     pub root: OsString,
     /// The state of its sources.
     pub tree: String,
+    /// What tells whether they are still in that state, and so whether
+    /// what this run compiles may be published under it. `None`: they held
+    /// uncommitted changes, and the run takes entries and makes none. A
+    /// worktree being edited has sources of its own, which no other
+    /// worktree comes to hold: each edit would leave an entry nothing
+    /// takes.
+    pub stamp: Option<Stamp>,
+}
+
+/// The files of the sources a run builds, as they were when it was keyed:
+/// their paths, sizes and times, which are told again without reading them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Stamp {
+    /// The directories it covers, as `PATH` lists them.
+    pub roots: OsString,
+    pub digest: String,
+}
+
+/// Runs git with these arguments in a directory, and returns its stdout.
+pub(crate) type Git<'a> = dyn Fn(&Path, &[&str]) -> Result<Vec<u8>, String> + 'a;
+
+impl Stamp {
+    /// The stamp of the worktrees `roots`; `None` where one holds a change
+    /// that is not committed (`Cargo.lock` aside: cargo writes it), or
+    /// cannot be told.
+    pub(crate) fn of_committed(roots: &[PathBuf], git: &Git<'_>) -> Option<Self> {
+        for root in roots {
+            let changes = git(
+                root,
+                &[
+                    "status",
+                    "--porcelain",
+                    "-z",
+                    "--untracked-files=normal",
+                    "--",
+                    ".",
+                    ":(exclude,glob)**/Cargo.lock",
+                ],
+            );
+            if !changes.ok()?.is_empty() {
+                return None;
+            }
+        }
+        Some(Self {
+            roots: std::env::join_paths(roots).ok()?,
+            digest: stamp(roots, git)?,
+        })
+    }
+
+    /// Whether the sources are as they were.
+    fn holds(&self) -> bool {
+        let roots: Vec<PathBuf> = std::env::split_paths(&self.roots).collect();
+        let git = |root: &Path, args: &[&str]| {
+            let output = Command::new("git")
+                .args(args)
+                .current_dir(root)
+                .env("GIT_OPTIONAL_LOCKS", "0")
+                .output()
+                .map_err(|error| error.to_string())?;
+            match output.status.success() {
+                true => Ok(output.stdout),
+                false => Err("git failed".to_owned()),
+            }
+        };
+        stamp(&roots, &git).is_some_and(|now| now == self.digest)
+    }
+}
+
+/// The digest of the path, size and time of every file of `roots` that git
+/// does not ignore, submodules included; `Cargo.lock` aside, which cargo
+/// writes while it builds, and whose choices are in each crate's key.
+fn stamp(roots: &[PathBuf], git: &Git<'_>) -> Option<String> {
+    let mut hasher = blake3::Hasher::new();
+    let mut field = |value: &[u8]| {
+        hasher.update(&(value.len() as u64).to_le_bytes());
+        hasher.update(value);
+    };
+    let mut pending = roots.to_vec();
+    while let Some(root) = pending.pop() {
+        let listed = git(
+            &root,
+            &[
+                "ls-files",
+                "-z",
+                "--cached",
+                "--others",
+                "--exclude-standard",
+            ],
+        )
+        .ok()?;
+        for path in listed
+            .split(|byte| *byte == 0)
+            .filter(|path| !path.is_empty())
+        {
+            let file = root.join(crate::daemon::key::git_path(path).ok()?);
+            if file.file_name() == Some(OsStr::new("Cargo.lock")) {
+                continue;
+            }
+            field(path);
+            match fs::symlink_metadata(&file) {
+                Ok(meta) if meta.is_dir() => {
+                    if file.join(".git").exists() {
+                        pending.push(file);
+                    }
+                }
+                Ok(meta) => {
+                    let written = meta
+                        .modified()
+                        .ok()?
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .ok()?;
+                    field(&meta.len().to_le_bytes());
+                    field(&written.as_nanos().to_le_bytes());
+                }
+                Err(_) => field(b"gone"),
+            }
+        }
+    }
+    Some(hasher.finalize().to_hex().to_string())
 }
 
 impl Members {
-    /// What the run of `request` tells the wrapper, its sources in the
-    /// state `tree`: something only where the request asks for it and its
-    /// workspace is found.
-    pub fn of(request: &crate::protocol::RunRequest, tree: &[u8]) -> Option<Self> {
-        let asked = request.env.iter().any(|(name, value)| {
+    /// Whether `request` asks to share its workspace's own crates.
+    pub(crate) fn asked(request: &crate::protocol::RunRequest) -> bool {
+        request.env.iter().any(|(name, value)| {
             crate::environment::same_name(&name.0, MEMBERS_VAR) && value.0 == "1"
-        });
-        if !asked {
+        })
+    }
+
+    /// What the run of `request` tells the wrapper, its sources as
+    /// `snapshot` has them: something only where the request asks for it
+    /// and its workspace is found.
+    pub fn of(
+        request: &crate::protocol::RunRequest,
+        snapshot: &crate::daemon::key::Snapshot,
+    ) -> Option<Self> {
+        if !Self::asked(request) {
             return None;
         }
         let workspace = crate::store::probe::Probe::request(request)
@@ -120,8 +252,27 @@ impl Members {
             .ok()?;
         Some(Self {
             root: workspace.root.into_os_string(),
-            tree: String::from_utf8(tree.to_vec()).ok()?,
+            tree: String::from_utf8(snapshot.identity().to_vec()).ok()?,
+            stamp: snapshot.stamp().cloned(),
         })
+    }
+
+    /// The stamp this process was told.
+    fn told_stamp() -> Option<Stamp> {
+        Some(Stamp {
+            roots: std::env::var_os(STAMPED_VAR)?,
+            digest: std::env::var(STAMP_VAR).ok()?,
+        })
+    }
+
+    /// Why what this run compiles of the workspace is not to be published
+    /// under the state of its sources; `None` when it is.
+    pub(crate) fn unpublishable(&self) -> Option<&'static str> {
+        match &self.stamp {
+            None => Some("the worktree had uncommitted changes when the run was keyed"),
+            Some(stamp) if !stamp.holds() => Some("the sources changed since the run was keyed"),
+            Some(_) => None,
+        }
     }
 
     /// What this process was told of the workspace the package in
@@ -136,6 +287,7 @@ impl Members {
         package.starts_with(&root).then_some(Self {
             root,
             tree: var(TREE_VAR)?.into_string().ok()?,
+            stamp: Self::told_stamp(),
         })
     }
 
@@ -155,6 +307,7 @@ impl Members {
         same.then_some(Self {
             root: cwd.into_os_string(),
             tree: var(TREE_VAR)?.into_string().ok()?,
+            stamp: Self::told_stamp(),
         })
     }
 }
@@ -1224,11 +1377,15 @@ impl Compilation {
                         .is_some_and(|value| value.contains(WORKSPACE))
                 })
                 || self.compiled_in(files, &names)?);
-        if own {
-            self.note(
-                "unshared",
-                "it holds its worktree's path, or what it read is gone",
-            );
+        let why = if own {
+            Some("it holds its worktree's path, or what it read is gone")
+        } else {
+            // What it read without telling is as it was when it compiled:
+            // the key says how it was when the run was keyed.
+            self.local.as_ref().and_then(Members::unpublishable)
+        };
+        if let Some(why) = why {
+            self.note("unshared", why);
             return fs::remove_dir_all(staging);
         }
         let meta = Meta {
@@ -2103,6 +2260,7 @@ mod tests {
         let members = Members {
             root: OsString::from("/work/tree"),
             tree: "0123abcd".to_owned(),
+            stamp: None,
         };
         let own = Compilation::of_package(&member, package.clone(), Some(members.clone()))
             .expect("shared");
@@ -2278,6 +2436,7 @@ mod tests {
             local: Some(Members {
                 root: root(name).join("tree").into_os_string(),
                 tree: String::new(),
+                stamp: None,
             }),
         };
         let printed = |name: &str| {

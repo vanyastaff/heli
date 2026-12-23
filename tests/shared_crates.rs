@@ -228,6 +228,33 @@ fn heli_in(fixture: &Fixture, dir: &Path, args: &[&str]) {
     assert_success(&output, &format!("cargo heli {}", args.join(" ")));
 }
 
+/// Commits everything in `root`, as a worktree an agent has just made holds
+/// the sources of a commit.
+fn commit(root: &Path) {
+    for args in [
+        &["add", "-A"][..],
+        &[
+            "-c",
+            "user.name=heli",
+            "-c",
+            "user.email=heli@example.invalid",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "--quiet",
+            "--message",
+            "sources",
+        ],
+    ] {
+        let git = std::process::Command::new("git")
+            .args(args)
+            .current_dir(root)
+            .output()
+            .expect("run git");
+        assert_success(&git, "git commit");
+    }
+}
+
 /// The entries of the store's shared crates, each with its record.
 fn entries(store: &Path) -> Vec<(PathBuf, Value)> {
     let mut entries = Vec::new();
@@ -711,6 +738,10 @@ fn a_workspace_crate_is_compiled_once_for_worktrees_with_the_same_sources() {
     let first = project(&fixture, "first", &vendor);
     let second = project(&fixture, "second", &vendor);
     let third = project(&fixture, "third", &vendor);
+    let fourth = project(&fixture, "fourth", &vendor);
+    commit(&first);
+    commit(&second);
+    commit(&third);
 
     heli_in(&fixture, &first, &["build", "--quiet"]);
     assert_eq!(entries_of(&store, "consumer"), 1);
@@ -727,19 +758,23 @@ fn a_workspace_crate_is_compiled_once_for_worktrees_with_the_same_sources() {
         std::fs::read(&rlibs[1]).expect("read")
     );
 
-    // One source differs in the third: its crate is its own.
-    write(
-        &third.join("src/lib.rs"),
-        "pub fn value() -> u32 { heli_shared_dep::value() + 0 }\n\
-         #[test] fn reads_the_dependency() { assert_eq!(value(), 12); }\n",
-    );
+    // One source differs in the third, not committed: its crate is its
+    // own, and an edit in progress makes no entry.
+    let edited = "pub fn value() -> u32 { heli_shared_dep::value() + 0 }\n\
+                  #[test] fn reads_the_dependency() { assert_eq!(value(), 12); }\n";
+    write(&third.join("src/lib.rs"), edited);
     heli_in(&fixture, &third, &["build", "--quiet"]);
+    assert_eq!(entries_of(&store, "consumer"), 1);
+    // Committed, the sources of the fourth are shared again.
+    write(&fourth.join("src/lib.rs"), edited);
+    commit(&fourth);
+    heli_in(&fixture, &fourth, &["build", "--quiet"]);
     assert_eq!(entries_of(&store, "consumer"), 2);
     let rlibs = built(&store, "libconsumer-");
-    assert_eq!(rlibs.len(), 3, "{rlibs:?}");
+    assert_eq!(rlibs.len(), 4, "{rlibs:?}");
 
     // What was linked is what each worktree's sources say.
-    for project in [&first, &second, &third] {
+    for project in [&first, &second, &third, &fourth] {
         heli_in(&fixture, project, &["test", "--quiet"]);
     }
 }
@@ -789,6 +824,7 @@ fn a_workspace_crates_build_script_runs_once_for_worktrees_with_the_same_sources
             let project = project(&fixture, name, &vendor);
             write(&project.join("build.rs"), script);
             write(&project.join("src/lib.rs"), source);
+            commit(&project);
             project
         })
         .collect();
@@ -843,6 +879,7 @@ fn a_workspace_script_runs_again_where_an_ignored_file_it_watches_differs() {
         write(&project.join(".gitignore"), "target/\n.env\n");
         write(&project.join(".env"), env);
         write(&project.join("build.rs"), script);
+        commit(&project);
         heli_in(&fixture, &project, &["build", "--quiet"]);
     }
     let mut seen: Vec<String> = artifacts(&store, "env", ".txt")
@@ -868,6 +905,37 @@ fn a_workspace_script_runs_again_where_an_ignored_file_it_watches_differs() {
         .map(|path| std::fs::read_to_string(path).expect("env.txt"))
         .collect();
     assert!(seen.contains(&"four".to_owned()), "stale: {seen:?}");
+}
+
+/// What a crate reads without telling is as it is when it compiles, not as
+/// it was when the run was keyed: where the sources changed meanwhile,
+/// nothing is published under the key.
+#[test]
+fn a_crate_compiled_after_its_sources_changed_is_not_published() {
+    let fixture = Fixture::new("basic");
+    let store = fixture.path("store");
+    fixture.configure(&format!(
+        "[store]\npaths = ['{}']\nshared_crates = true\nshared_members = true\n",
+        store.display()
+    ));
+    let vendor = vendor(&fixture);
+    let project = project(&fixture, "first", &vendor);
+    // The script edits a source after the run is keyed and before the
+    // crate compiles, as an agent does during a long build.
+    write(
+        &project.join("build.rs"),
+        "fn main() {\n    \
+         std::fs::write(\"template.txt\", \"edited\").unwrap();\n    \
+         println!(\"cargo::rerun-if-changed=build.rs\");\n}\n",
+    );
+    write(&project.join("template.txt"), "as keyed");
+    commit(&project);
+    heli_in(&fixture, &project, &["build", "--quiet"]);
+
+    assert_eq!(entries_of(&store, "consumer"), 0);
+    let log = std::fs::read_to_string(store.join(".crates").join("log")).expect("the log");
+    let why = "unshared consumer the sources changed since the run was keyed";
+    assert!(log.contains(why), "no `{why}` in:\n{log}");
 }
 
 /// A workspace's own crate that compiles its directory in is another
@@ -1101,6 +1169,7 @@ fn a_workspace_crate_a_proc_macro_compiled_a_path_into_is_not_shared() {
              std::fs::canonicalize(directory()).unwrap(),\n        \
              std::fs::canonicalize(std::env::current_dir().unwrap()).unwrap()\n    );\n}\n",
         );
+        commit(&project);
         heli_in(&fixture, &project, &["build", "--quiet"]);
         heli_in(&fixture, &project, &["test", "--quiet"]);
     }

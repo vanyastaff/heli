@@ -1005,10 +1005,21 @@ sources being mutable asks for:
   which files a crate reads, but a proc-macro reads what it likes without
   telling anyone, anywhere in the workspace: nothing less than the same
   sources everywhere makes two compilations the same.
+- **Only committed sources make entries.** A run whose worktree (or a
+  path dependency's) holds a change that is not committed, `Cargo.lock`
+  aside, takes entries and makes none: a worktree being edited has sources
+  of its own, and each edit would leave an entry nothing takes. Two
+  worktrees with the same uncommitted edit compile it each.
+- **Nothing is published once the sources changed.** The key says how the
+  sources were when the run was keyed; a crate compiles later, and what a
+  proc-macro or a build script reads without telling is as it is then. So
+  the daemon notes the path, size and time of every file
+  (`HELI_SHARED_STAMP`), and before it publishes a crate or keeps a script's
+  run the wrapper lists them again: where one differs, the result stays in
+  its build directory. A file a build script writes into the sources counts
+  as a change.
 - **Every file the compiler read**, by its dep-info, is recorded with its
-  digest, in the package too, and checked on a hit: a file changed
-  between the moment the run was keyed and the moment the crate was
-  compiled makes an entry no other worktree's sources match.
+  digest, in the package too, and checked on a hit.
 - **A crate that compiles a path of its worktree in is not shared.** Its
   dep-info says so (`# env-dep:CARGO_MANIFEST_DIR=...`): the files its
   tests read are another worktree's. `CARGO_MANIFEST_DIR` is not part of
@@ -1043,7 +1054,8 @@ sources being mutable asks for:
   would without heli.
 
 After the first change in a worktree its sources are its own, and its
-crates are compiled there, as cargo decides: what was linked stays fresh
+crates are compiled there, and published once the change is committed, as
+cargo decides: what was linked stays fresh
 until its own sources or dependencies change. The gain is the first build
 of a worktree, and any build of a worktree that is where another was.
 
@@ -1057,7 +1069,7 @@ against 0.1 s inside heli. Where nothing scans new files the same hits
 cost what heli spends on them.
 
 What the same sources do not cover: a file git ignores that a proc-macro
-or a build script reads (an `.env`), a path a proc-macro compiles in from
+reads, or a build script reads without naming it (an `.env`), a path a proc-macro compiles in from
 its own environment in a form the search does not know (compressed, hashed,
 or another spelling of the directory), and what a build script asks git without watching a
 file: two worktrees with the same files may be on different commits. A run heli cannot key (outside a git repository, or with

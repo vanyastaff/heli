@@ -109,11 +109,18 @@ pub fn spawn(
     // Never an outer run's: they name that run's workspace and sources.
     command
         .env_remove(crate::crates::ROOT_VAR)
-        .env_remove(crate::crates::TREE_VAR);
+        .env_remove(crate::crates::TREE_VAR)
+        .env_remove(crate::crates::STAMP_VAR)
+        .env_remove(crate::crates::STAMPED_VAR);
     if let Some(members) = members {
         command
             .env(crate::crates::ROOT_VAR, &members.root)
             .env(crate::crates::TREE_VAR, &members.tree);
+        if let Some(stamp) = &members.stamp {
+            command
+                .env(crate::crates::STAMP_VAR, &stamp.digest)
+                .env(crate::crates::STAMPED_VAR, &stamp.roots);
+        }
     }
     let (mut child, tree) = tree::spawn(&mut command)?;
     if guarded {
