@@ -73,6 +73,14 @@ as no class, and a reply it does not know is skipped while it follows a run
 (elsewhere it is an answer it did not expect). A daemon still sends a new
 reply only to a client whose request says it reads it.
 
+The handshake has 5 s, and so has the first answer to the run. A daemon
+acknowledges a run (`Preparing`) as soon as it has read it, before it
+admits it: on a loaded host admission has taken longer than 5 s with 32
+calls at once, and a call that gave up then ran its command itself, beside
+the daemon's runs. A daemon that says nothing within 5 s of the request is
+taken for a hung one, and the call runs directly. A refusal that hands over
+([below](#handover)) has the client connect again for 5 s from that refusal.
+
 **Upgrading.** `cargo heli self-upgrade [--now [--yes]] [--to <version> |
 --path <dir>]` installs the new version into `<state directory>/upgrade`
 (`cargo install cargo-heli --locked --force --root …`, with

@@ -236,7 +236,9 @@ pub fn run(mut invocation: Invocation, depth: u32) -> ! {
             }
             Ok(Some(stream)) => {
                 let plan = output::plan(&invocation, mode);
-                let deadline = Instant::now() + HANDSHAKE_TIMEOUT;
+                // Counted from the first handover refusal, not from here: a
+                // submit acknowledged by `Preparing` may take any time.
+                let mut deadline: Option<Instant> = None;
                 let mut stream = stream;
                 loop {
                     match submit(
@@ -251,7 +253,11 @@ pub fn run(mut invocation: Invocation, depth: u32) -> ! {
                         // The daemon hands over to a new one
                         // (docs/daemon.md, "Handover"): connect again, which
                         // reaches it, or starts it.
-                        Err(NotTaken { handover: true, .. }) if Instant::now() < deadline => {
+                        Err(NotTaken { handover: true, .. })
+                            if Instant::now()
+                                < *deadline
+                                    .get_or_insert_with(|| Instant::now() + HANDSHAKE_TIMEOUT) =>
+                        {
                             std::thread::sleep(HANDOVER_PAUSE);
                             match reach(&locations, Some(depth)) {
                                 Ok(Some(next)) => stream = next,

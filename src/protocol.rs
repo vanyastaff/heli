@@ -268,8 +268,10 @@ impl Cache {
 /// What the daemon answers.
 #[derive(Debug, Serialize, Deserialize)]
 pub enum Reply {
-    /// The daemon is preparing source keys or selected immutable inputs. No
+    /// The daemon has the run and is admitting it: preparing source keys or
+    /// selected immutable inputs, or waiting its turn on a loaded host. No
     /// command has started; the client may remove its first-answer deadline.
+    /// Sent first to every client whose request reads `Spawned`.
     Preparing,
     /// The daemon accepted the run, and starts it now or once its wait
     /// ends; or, with `attached`, the same run was already in flight as
