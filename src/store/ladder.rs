@@ -38,8 +38,8 @@
 //!    of live worktrees idle that long.
 //!
 //! An active unit is left as it is: rustc drops the sessions it will not
-//! reuse, interrupted ones included, at the unit's next build, and only it
-//! knows which one that is.
+//! reuse, interrupted ones included, at the unit's next successful build,
+//! and only it knows which one that is.
 //!
 //! A victim inside one taken before only counts the bytes left in it; one
 //! inside a victim taken before is not one.

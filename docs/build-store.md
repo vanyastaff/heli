@@ -210,7 +210,8 @@ worktree can leave files behind), or, outside a repository, its
 `Cargo.toml`; an **orphan** once the worktree is gone; and **unknown**
 without a manifest, as a home an older heli published is until a run
 selects it again: nothing heli knows selects it. `status` and `gc` list
-homes as `home`, and they count toward the budget.
+homes as `home`, and they count toward the budget, but for the `.crate`
+archives they share through `.crate-cache` ([worktree Cargo homes](#worktree-cargo-homes)).
 
 `cargo heli gc --dry-run` lists every directory, build and target, with its
 state, size, workspace and repository, and the victims an eviction pass
@@ -286,7 +287,7 @@ come where they belong (6 first, 7 after 0, 8 after 7), so that the numbers `gc`
    the store. Each unit ever built leaves one; in the example they make up
    114 GB of one worktree. A younger unit keeps every `s-*` session
    directory in it: rustc drops the ones it will not reuse, those of
-   interrupted builds included, at the unit's next build.
+   interrupted builds included, at the unit's next successful build.
 2. Orphans that no new worktree claimed within 24 h ([recycling](#recycling)), longest
    unclaimed first; and the isolated Cargo homes ([accounting](#accounting)) of
    removed worktrees unclaimed that long, and of no known worktree idle

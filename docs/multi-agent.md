@@ -59,7 +59,8 @@ Nested Cargo and nested Heli retain the parent's chosen home, including
 generated projects with additional dependencies. Credentials/configuration
 changes select a new home generation for a new outer invocation, while live
 nested consumers retain the existing generation. Homes are protected while
-a cargo builds with them; their bytes count toward the artifact GC budget,
+a cargo builds with them; their bytes count toward the artifact GC budget
+(not those of the `.crate` archives homes share through `.crate-cache`),
 and the home of a removed worktree is retired like its build directory
 ([build store](build-store.md#accounting)). Original home
 `config.toml` keeps its relative path origins; legacy home `config` is

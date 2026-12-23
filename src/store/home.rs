@@ -28,7 +28,9 @@
 //! tier 5 for the home of a live worktree idle for `dir_hours`. A home is
 //! evicted whole, into [`trash`] beside it, on its volume; a worktree that
 //! runs again gets a new one, and downloads again. A home counts toward the
-//! budget like any directory, and `status` and `gc` list it as `home`.
+//! budget like any directory, but for the archives it shares through
+//! [`CRATE_CACHE`] ([`shared_archive`]), and `status` and `gc` list it as
+//! `home`.
 
 use std::fs::{self, File};
 use std::io;
