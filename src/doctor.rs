@@ -863,6 +863,23 @@ pub fn diagnose(inputs: &Inputs) -> Report {
                 "`.crates/log` in the store says why each was compiled; a new toolchain, or dependencies no worktree built yet, pass on their own.",
             );
         }
+        let scripts = &sharing.scripts;
+        if sharing.enabled && scripts.not_kept > 0 {
+            let reason = scripts
+                .top_reason
+                .as_ref()
+                .map(|top| format!(" The most common reason: {} ({}).", top.reason, top.count))
+                .unwrap_or_default();
+            add(
+                "scripts-not-kept",
+                "note",
+                format!(
+                    "{} build-script runs over the last hour ran and were not kept for other worktrees, which run them again.{reason}",
+                    scripts.not_kept
+                ),
+                "`.crates/log` in the store has a `script-unkept` line for each, with why.",
+            );
+        }
     }
     let client = env!("CARGO_PKG_VERSION");
     if let Some(version) = &inputs.daemon_version
@@ -1058,6 +1075,38 @@ mod tests {
         // Too few to tell, or linking well.
         assert!(diagnose(&with(true, 0, 19, many())).findings.is_empty());
         assert!(diagnose(&with(true, 50, 50, many())).findings.is_empty());
+    }
+
+    /// Shared build-script runs that were not kept for other worktrees are
+    /// reported with the most common reason.
+    #[test]
+    fn build_script_runs_not_kept_are_reported() {
+        let with = |not_kept| Inputs {
+            sharing: Some(crate::sharing::Recent {
+                enabled: true,
+                scripts: crate::sharing::Scripts {
+                    run: 10,
+                    not_kept,
+                    top_reason: Some(crate::sharing::TopReason {
+                        reason: "it watches a directory".to_owned(),
+                        count: not_kept,
+                    }),
+                    ..crate::sharing::Scripts::default()
+                },
+                ..crate::sharing::Recent::default()
+            }),
+            ..Inputs::default()
+        };
+        let report = diagnose(&with(3));
+        assert_eq!(ids(&report), ["scripts-not-kept"]);
+        assert!(
+            report.findings[0].message.contains("3 build-script runs")
+                && report.findings[0]
+                    .message
+                    .contains("it watches a directory (3)"),
+            "{report:?}"
+        );
+        assert!(diagnose(&with(0)).findings.is_empty());
     }
 
     #[test]

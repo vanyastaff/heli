@@ -36,9 +36,16 @@ volume is above the floor, through `CARGO_BUILD_BUILD_DIR=<that
 store>/{workspace-path-hash}`, which its nested cargos inherit; its
 clients get `cargo-heli: note: the volume of <store> is under its floor
 ([store] floor_mb); building in <other> instead` (not with `--output
-quiet`). It starts cold there, and goes back to its own volume's store
-once that volume is above the floor again. heli asks cargo where the build
-directory is only while some store's volume is under the floor; an
+quiet`). It starts cold there, and stays there, with `cargo-heli: note:
+the volume of <store> is still near its floor ([store] floor_mb); building
+in <other> as before`, until its own volume is above the floor by the
+eviction margin (15 % of it) or it last ran in its own store: back just
+above the floor, its next build would take the volume under again, and
+each run would move, cold. Eviction acts only under the floor, so a volume
+can stay within the margin, and the run in the other store, warm, until
+something frees it. heli asks cargo where the build directory is only
+while some store's volume is under the floor or within the margin and a
+store on another volume is above the floor; an
 inherited `CARGO_BUILD_BUILD_DIR` and a `build-dir` outside every store
 heli manages are kept (`src/store/placement.rs`, #135).
 
@@ -894,12 +901,16 @@ build scripts](#shared-build-scripts)). It is set aside as `log.1` at 4 MiB.
   directly, without the daemon, has no line.
 - **`status`** says `sharing off`, or how many of the compilations that
   could be shared over the last hour were linked, from the logs of the
-  stores ([observability](observability.md)).
+  stores ([observability](observability.md)), then, where shared build
+  scripts ran, `; build scripts: N replayed, M run, K not kept, L not
+  shareable (most: <reason>)`.
 - **`doctor`** notes sharing that is off where several worktrees of one
   repository build in the stores (`sharing-off`), and sharing that linked
   under 5 % of at least 20 compilations over the last hour, with the most
-  common reason of those compiled (`sharing-misses`). It reads the same
-  stores as `status`.
+  common reason of those compiled (`sharing-misses`), and build-script runs
+  over the last hour that ran and were not kept for other worktrees, with
+  the most common reason (`scripts-not-kept`). It reads the same stores as
+  `status`.
 
 When rustc, run through the wrapper, fails on a damaged crate file (E0786,
 or "only metadata stub"), the wrapper adds each `--extern` file's size and

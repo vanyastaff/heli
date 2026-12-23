@@ -199,6 +199,26 @@ pub struct Recent {
     /// The most frequent reason of the `misses`. Why a crate is not one
     /// that can be shared is not among them.
     pub top_reason: Option<TopReason>,
+    /// Shared build scripts ([`crate::scripts`]).
+    #[serde(default)]
+    pub scripts: Scripts,
+}
+
+/// What the stores' logs say of shared build-script runs.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Scripts {
+    /// Runs replayed from an entry.
+    pub replayed: u64,
+    /// Runs that could be shared and ran.
+    pub run: u64,
+    /// Runs that ran and were not kept for others (a watched directory, an
+    /// input that cannot be digested, a full disk).
+    pub not_kept: u64,
+    /// Runs that are not ones heli shares, and workspace runs of a worktree
+    /// being edited, which are not shared until committed.
+    pub not_shared: u64,
+    /// The most frequent reason a run was not kept or not shared.
+    pub top_reason: Option<TopReason>,
 }
 
 impl Recent {
@@ -231,6 +251,7 @@ impl Recent {
             ..Self::default()
         };
         let mut reasons = BTreeMap::new();
+        let mut script_reasons = BTreeMap::new();
         for line in lines {
             if written_at(line).is_none_or(|at| at.saturating_add(WINDOW_S) < now) {
                 continue;
@@ -246,13 +267,32 @@ impl Recent {
                         *reasons.entry(why.to_owned()).or_insert(0) += 1;
                     }
                 }
+                "script-hit" => recent.scripts.replayed += 1,
+                "script-miss" => recent.scripts.run += 1,
+                "script-unkept" | "script-unshared" => {
+                    // A workspace run of a worktree being edited is not one
+                    // to share yet: expected, so not counted as not kept.
+                    let expected = crate::crates::UNPUBLISHABLE.contains(&why);
+                    if what == "script-unkept" && !expected {
+                        recent.scripts.not_kept += 1;
+                    } else {
+                        recent.scripts.not_shared += 1;
+                    }
+                    if !why.is_empty() && !expected {
+                        *script_reasons.entry(why.to_owned()).or_insert(0) += 1;
+                    }
+                }
                 _ => {}
             }
         }
-        recent.top_reason = most_first(&reasons).next().map(|(why, count)| TopReason {
-            reason: why.to_owned(),
-            count,
-        });
+        let top = |reasons: &BTreeMap<String, u64>| {
+            most_first(reasons).next().map(|(why, count)| TopReason {
+                reason: why.to_owned(),
+                count,
+            })
+        };
+        recent.top_reason = top(&reasons);
+        recent.scripts.top_reason = top(&script_reasons);
         recent
     }
 
@@ -271,13 +311,26 @@ impl Recent {
         if !self.enabled {
             return "sharing off\n".to_owned();
         }
-        match self.percent() {
+        let crates = match self.percent() {
             Some(percent) => format!(
-                "sharing on, {percent} % of {} shared crates linked over the last hour\n",
+                "sharing on, {percent} % of {} shared crates linked over the last hour",
                 self.decisions()
             ),
-            None => "sharing on, no shared crates built over the last hour\n".to_owned(),
+            None => "sharing on, no shared crates built over the last hour".to_owned(),
+        };
+        let scripts = &self.scripts;
+        if scripts.replayed + scripts.run + scripts.not_kept + scripts.not_shared == 0 {
+            return crates + "\n";
         }
+        let reason = scripts
+            .top_reason
+            .as_ref()
+            .map(|top| format!(" (most: {})", top.reason))
+            .unwrap_or_default();
+        format!(
+            "{crates}; build scripts: {} replayed, {} run, {} not kept, {} not shareable{reason}\n",
+            scripts.replayed, scripts.run, scripts.not_kept, scripts.not_shared
+        )
     }
 }
 
@@ -419,6 +472,42 @@ garbage
 ";
         let recent = Recent::of_lines(log.lines(), 5004);
         assert_eq!(recent.top_reason, Some(top("no entry", 1)));
+    }
+
+    /// Shared build scripts are counted apart from crates, and why a run
+    /// was not kept or not shared is told, not only in the store's log.
+    #[test]
+    fn build_scripts_are_counted_with_why_they_were_not_kept() {
+        let log = "\
+5000 script-hit a 
+5000 script-miss b no entry
+5000 script-miss c no entry
+5000 script-unkept d it watches a directory
+5000 script-unkept e it watches a directory
+5000 script-unshared f no Cargo.lock
+5000 script-unkept h the worktree had uncommitted changes when the run was keyed
+5000 hit g 
+";
+        let recent = Recent::of_lines(log.lines(), 5004);
+        assert_eq!((recent.hits, recent.misses), (1, 0), "crates apart");
+        assert_eq!(
+            recent.scripts,
+            Scripts {
+                replayed: 1,
+                run: 2,
+                not_kept: 2,
+                not_shared: 2,
+                top_reason: Some(top("it watches a directory", 2)),
+            }
+        );
+        assert!(
+            Recent {
+                enabled: true,
+                ..recent
+            }
+            .text()
+            .contains("build scripts: 1 replayed, 2 run, 2 not kept, 2 not shareable (most: it watches a directory)"),
+        );
     }
 
     #[test]

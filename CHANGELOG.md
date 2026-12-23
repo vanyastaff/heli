@@ -73,6 +73,16 @@ Fixes from a review of 0.0.7–0.0.11. After upgrading, run
   host an exec whose slot was free still took 0.1 s or more to be handed
   it, and said so as if it had waited in line. The line, and the
   `command-slot` event, now come only after a wait in line.
+- **A damaged record kept its shared entry out for good.** A shared-crate
+  or build-script entry whose `meta.json` was damaged but whose files were
+  whole was never replaced: no hit could read it, and the next compilation
+  of its key discarded its own good copy. It is now replaced.
+- **Builds moved between stores at the floor.** A run moved off a volume
+  under its floor came back as soon as the volume was just above it, took
+  it under again, and the next run moved again, cold each time. A run that
+  builds in another store already, and ran there last, now stays there
+  until its own volume is above the floor by the eviction margin (15 % of
+  it).
 - **Memory counted as always short on small machines.** The default low
   watermark was at least 6 GB whatever the RAM, so on 8 or 16 GB (and a
   7 GB CI runner) slots were withheld and runs held from the first sample.
@@ -87,6 +97,10 @@ Fixes from a review of 0.0.7–0.0.11. After upgrading, run
   `status` shows whether sharing is on and its hit ratio over the last
   hour, and `doctor` notes sharing that is off on a host with several
   worktrees of a repository, or on and linking almost nothing.
+- `status` also counts shared build-script runs (replayed, run, not kept,
+  not shareable, with the most common reason), in its text and in
+  `sharing.scripts` of `--json`, and `doctor` notes runs that were not
+  kept (`scripts-not-kept`).
 - CI runs the build-store tests on the minimum supported cargo (1.99,
   the old build-directory layout), and releases wait for CI.
 

@@ -10,10 +10,17 @@
 //! run gets `CARGO_BUILD_BUILD_DIR=<other store>/{workspace-path-hash}`,
 //! which its nested cargos inherit too, and its clients a note.
 //!
-//! It costs nothing while every store's volume is above the floor: only
-//! then does heli ask cargo where the build directory is
-//! (`cargo metadata --no-deps`). A `build-dir` of the user's own (outside
-//! every store heli manages) is never moved.
+//! A run already moved stays in the other store until its own volume is
+//! above the floor by the eviction margin (15 % of it,
+//! `ladder::Policy::margin`), if it ran there last: back just above the
+//! floor, its next build would take the volume under again, and each run
+//! would build cold in the other store.
+//!
+//! It costs nothing while every store's volume is above the floor and the
+//! margin, or no other volume has a store to go to: only otherwise does heli
+//! ask cargo where the build directory is (`cargo metadata --no-deps`). A
+//! `build-dir` of the user's own (outside every store heli manages) is never
+//! moved.
 
 use std::path::{Path, PathBuf};
 
@@ -46,6 +53,11 @@ where
     let floor = config.floor_mb?.saturating_mul(MB);
     let free = |store: &Path| (volumes.root)(store).and_then(|root| (volumes.free)(&root));
     let full = |store: &Path| free(store).is_some_and(|free| free < floor);
+    // Within the eviction margin past the floor: a run that builds in
+    // another store already stays there, or each build back here would take
+    // the volume under again and the next would move again, cold.
+    let back_to = floor.saturating_add(super::ladder::Policy::margin(floor));
+    let near = |store: &Path| free(store).is_some_and(|free| free < back_to);
     // Stores that may receive the build directory: configured, on a volume
     // above the floor, in the configuration's order.
     let open: Vec<&PathBuf> = config
@@ -56,26 +68,53 @@ where
     if open.is_empty() {
         return None;
     }
-    let mut candidates = config
+    let candidates = config
         .paths
         .iter()
         .cloned()
         .chain(super::serving(config, cwd).ok());
-    if !candidates.any(|store| full(&store)) {
+    let near_volumes: Vec<PathBuf> = candidates
+        .filter(|store| near(store))
+        .filter_map(|store| (volumes.root)(&store))
+        .collect();
+    // Nothing near its floor, or nowhere else to go: cargo is not asked.
+    if near_volumes.is_empty()
+        || !open
+            .iter()
+            .any(|open| (volumes.root)(open).is_some_and(|root| !near_volumes.contains(&root)))
+    {
         return None;
     }
     let build_dir = build_dir()?;
     let store = super::store_of(config, &build_dir)?;
-    if !full(&store) {
+    let volume = (volumes.root)(&store)?;
+    let elsewhere = |open: &&PathBuf| (volumes.root)(open).is_some_and(|root| root != volume);
+    if full(&store) {
+        let to = open.into_iter().find(elsewhere)?;
+        let note = format!(
+            "cargo-heli: note: the volume of {} is under its floor ([store] floor_mb); \
+             building in {} instead",
+            store.display(),
+            to.display()
+        );
+        return Some((super::build_dir(to), note));
+    }
+    if !near(&store) {
         return None;
     }
-    let volume = (volumes.root)(&store)?;
-    let to = open
-        .into_iter()
-        .find(|open| (volumes.root)(open).is_some_and(|root| root != volume))?;
+    // The same workspace's directory in another store, where an earlier run
+    // was moved to (the build directory is `<store>/{workspace-path-hash}`),
+    // if it ran there last: a leftover of a move long since undone does not
+    // take the run from its warm directory here.
+    let hashed = build_dir.strip_prefix(&store).ok()?;
+    let here = super::owner::read(&build_dir).map_or(0, |owner| owner.last_run);
+    let to = open.into_iter().filter(elsewhere).find(|open| {
+        let there = open.join(hashed);
+        there.is_dir() && super::owner::read(&there).is_some_and(|owner| owner.last_run >= here)
+    })?;
     let note = format!(
-        "cargo-heli: note: the volume of {} is under its floor ([store] floor_mb); \
-         building in {} instead",
+        "cargo-heli: note: the volume of {} is still near its floor ([store] floor_mb); \
+         building in {} as before",
         store.display(),
         to.display()
     );
@@ -163,6 +202,103 @@ mod tests {
             None
         );
         // With every volume full, there is nowhere to go.
+        let all_full = Volumes {
+            root,
+            free: |_: &Path| Some(0),
+        };
+        assert_eq!(
+            redirect(&config, &worktree, &all_full, || Some(build.clone())),
+            None
+        );
+    }
+
+    /// A run that builds elsewhere already stays there until its own
+    /// volume is above the floor by the eviction margin (15 % of it): back
+    /// just above the floor, the next build would take it under again, and
+    /// each run would build cold in the other store (no hysteresis).
+    #[test]
+    fn a_run_moved_away_comes_back_only_past_the_margin() {
+        let dir = crate::test_tmp::tempdir();
+        let base = dir.path().to_path_buf();
+        let e = base.join("e").join("heli-cache");
+        let d = base.join("d").join("heli-cache");
+        let build = d.join("ab").join("0123456789abcd");
+        let worktree = base.join("d").join("flui");
+        let root = |path: &Path| {
+            let below = path.strip_prefix(&base).ok()?;
+            Some(base.join(below.components().next()?))
+        };
+        let config = config(&[&e, &d], 100);
+        // D: 105 MB free: above the 100 MB floor, within its 15 MB margin.
+        let near = Volumes {
+            root,
+            free: |volume: &Path| {
+                Some(if volume.ends_with("d") {
+                    105 << 20
+                } else {
+                    1 << 30
+                })
+            },
+        };
+        // Never moved: it stays on D:.
+        assert_eq!(
+            redirect(&config, &worktree, &near, || Some(build.clone())),
+            None
+        );
+        // Moved to E: before, and run there last: it stays on E:.
+        let moved = e.join("ab").join("0123456789abcd");
+        crate::store::owner::record_run(&build, &worktree, None, 100).unwrap();
+        crate::store::owner::record_run(&moved, &worktree, None, 200).unwrap();
+        let (to, note) =
+            redirect(&config, &worktree, &near, || Some(build.clone())).expect("kept on E:");
+        assert_eq!(to, e.join(crate::store::WORKSPACE_PATH_HASH));
+        assert!(note.contains("still"), "{note}");
+        // Run on D: since: E:'s directory is a leftover, and the run stays
+        // in its warm directory on D:.
+        crate::store::owner::record_run(&build, &worktree, None, 300).unwrap();
+        assert_eq!(
+            redirect(&config, &worktree, &near, || Some(build.clone())),
+            None
+        );
+        crate::store::owner::record_run(&moved, &worktree, None, 400).unwrap();
+        // With no store on another volume, cargo is not even asked.
+        let alone = StoreConfig {
+            paths: vec![d.clone()],
+            ..config.clone()
+        };
+        assert_eq!(
+            redirect(&alone, &worktree, &near, || panic!("cargo asked")),
+            None
+        );
+        // Past the margin it goes back.
+        let back = Volumes {
+            root,
+            free: |volume: &Path| {
+                Some(if volume.ends_with("d") {
+                    116 << 20
+                } else {
+                    1 << 30
+                })
+            },
+        };
+        assert_eq!(
+            redirect(&config, &worktree, &back, || Some(build.clone())),
+            None
+        );
+    }
+
+    #[test]
+    fn with_every_volume_full_there_is_nowhere_to_go() {
+        let dir = crate::test_tmp::tempdir();
+        let base = dir.path().to_path_buf();
+        let d = base.join("d").join("heli-cache");
+        let build = d.join("ab").join("0123456789abcd");
+        let worktree = base.join("d").join("flui");
+        let root = |path: &Path| {
+            let below = path.strip_prefix(&base).ok()?;
+            Some(base.join(below.components().next()?))
+        };
+        let config = config(&[&d], 10);
         let all_full = Volumes {
             root,
             free: |_: &Path| Some(0),

@@ -26,14 +26,13 @@ are whole seconds since 1970 (UTC); `status` never starts a daemon.
   `null` when none answers;
 - `pool`: `slots`, `free`, `withheld`, `in_use` (`slots − free − withheld`,
   never below 0), or `null` when no daemon answers;
-- `external_slots`: the slots in use that the daemon did not lend and no
-  run of a retiring daemon holds, absent when there are none; the text form
-  ends the `pool` line with `(<N> external)`. Something outside the daemon
-  holds them: a bare `cargo` or another jobserver client of the host pool, or
-  a process that died without returning them, which the
-  [top-up](host-pool.md) recovers once nothing else holds the pool. It is a
-  hint, not a count of one kind: a run that draws from the host pool directly,
-  having no run pool of its own, is counted there too;
+- `external_slots`: the host-pool slots in use that no heli daemon took,
+  on the `pool` line as `(<N> external)`: a bare `cargo` or another
+  jobserver client of the host pool, or a process that died without
+  returning them, which the [top-up](host-pool.md) recovers once nothing
+  else holds the pool. Absent when there are none, and when they cannot be
+  told from heli's own: a run draws from the host pool directly (it has no
+  run pool of its own), or a retiring daemon does not say what it holds;
 - `saturation`: what the broker counts of the pool's [saturation](host-pool.md#saturation):
   `active_runs`, `waiting_runs` (0 while the pool is not saturated),
   `saturated_s` (how long it has been, `null` while it is not),
@@ -47,7 +46,10 @@ are whole seconds since 1970 (UTC); `status` never starts a daemon.
   `enabled` (`[store] shared_crates`), `window_s` (3600), and over that
   window `hits` (crates linked), `misses` (crates compiled to be shared) and
   `top_reason`, `{"reason": "no entry", "count": 2}`: the most frequent
-  reason of the `misses`, `null` without any. The client fills it in from its
+  reason of the `misses`, `null` without any; and `scripts`, the same of
+  shared build scripts: `replayed`, `run`, `not_kept` (ran, and not kept
+  for other worktrees), `not_shared` (not runs heli shares) and
+  `top_reason`, the most frequent reason of the last two. The client fills it in from its
   configuration and the logs of the stores heli manages and of the one that
   serves the working directory, with or without a daemon; absent
   when the configuration cannot be read. The text form is the `sharing`
@@ -101,11 +103,6 @@ are whole seconds since 1970 (UTC); `status` never starts a daemon.
   cargo holds show here too; those a retiring daemon holds for its runs do
   not (`direct_runs` is `true` when one cannot tell how many it holds).
   Absent while none are missing. The text form adds a line under `pool`;
-- `external_slots`: the host-pool slots in use that no heli daemon took (bare
-  cargos, other jobserver clients, lost slots), shown on the `pool` line as
-  `(2 external)`. Absent when there are none, or when they cannot be told
-  from heli's own (a run draws from the pool directly, or a retiring daemon
-  does not say what it holds);
 - `retiring`: the daemons that handed over to this one and still serve
   their runs ([handover](daemon.md#handover)), each with `pid`, `version`,
   `since`, `runs` (as in `runs`, as the retiring daemon last wrote
