@@ -895,3 +895,50 @@ fn a_cache_hit_takes_no_link_slot() {
     assert!(finished.is_some(), "cache hits waited for a link slot");
     assert!(status.success(), "cargo heli build: {status}");
 }
+
+/// A path of its worktree that a proc-macro compiles into a workspace's
+/// own crate leaves no `env-dep` line: the crate is still not shared, so
+/// that every worktree names its own directory.
+#[test]
+fn a_workspace_crate_a_proc_macro_compiled_a_path_into_is_not_shared() {
+    let fixture = Fixture::new("basic");
+    let store = fixture.path("store");
+    fixture.configure(&format!(
+        "[store]\npaths = ['{}']\nshared_crates = true\nshared_members = true\n",
+        store.display()
+    ));
+    let vendor = vendor(&fixture);
+    for name in ["first", "second"] {
+        let project = project(&fixture, name, &vendor);
+        write(
+            &project.join("Cargo.toml"),
+            "[workspace]\n[package]\nname='consumer'\nversion='0.1.0'\nedition='2021'\n\
+             [dependencies]\nheli-shared-dep='=1.0.0'\nhere={path='here'}\n",
+        );
+        write(
+            &project.join("here/Cargo.toml"),
+            "[package]\nname='here'\nversion='0.1.0'\nedition='2021'\n[lib]\nproc-macro=true\n",
+        );
+        write(
+            &project.join("here/src/lib.rs"),
+            "extern crate proc_macro;\n\
+             #[proc_macro]\n\
+             pub fn here(_: proc_macro::TokenStream) -> proc_macro::TokenStream {\n    \
+             format!(\"{:?}\", std::env::var(\"CARGO_MANIFEST_DIR\").unwrap()).parse().unwrap()\n}\n",
+        );
+        write(
+            &project.join("src/lib.rs"),
+            "pub fn value() -> u32 { heli_shared_dep::value() }\n\
+             pub fn directory() -> &'static str { here::here!() }\n\
+             #[test] fn names_its_own_directory() {\n    \
+             assert_eq!(\n        \
+             std::fs::canonicalize(directory()).unwrap(),\n        \
+             std::fs::canonicalize(std::env::current_dir().unwrap()).unwrap()\n    );\n}\n",
+        );
+        heli_in(&fixture, &project, &["build", "--quiet"]);
+        heli_in(&fixture, &project, &["test", "--quiet"]);
+    }
+    assert_eq!(entries_of(&store, "consumer"), 0);
+    // What compiles no path of its worktree in is still shared.
+    assert_eq!(entries_of(&store, "here"), 1);
+}

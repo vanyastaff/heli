@@ -601,8 +601,10 @@ fn code(status: ExitStatus) -> i32 {
 /// what it likes without telling anyone, in any directory of the
 /// workspace, so nothing less than the same sources everywhere makes two
 /// compilations the same. A crate that compiles its own directory in
-/// (`env!("CARGO_MANIFEST_DIR")`, for the files its tests read) is not
-/// shared: the path is another worktree's.
+/// (`env!("CARGO_MANIFEST_DIR")`, for the files its tests read, or a
+/// literal a proc-macro wrote of it) is not shared: the path is another
+/// worktree's. Its compiler is told to write the directory as `.` where it
+/// records it of its own accord.
 #[derive(Debug)]
 struct Compilation {
     crate_name: String,
@@ -971,6 +973,16 @@ impl Compilation {
         if let Some(at) = staged.iter().position(|arg| arg == "--out-dir") {
             staged[at + 1] = files.clone().into_os_string();
         }
+        // What rustc records of the workspace's directory for a debugger
+        // and `file!` is made relative: another worktree links it. (After
+        // cargo's own arguments, and no part of the key: a flag of the
+        // user's own for the same prefix gives way to it.)
+        if let Some(local) = &self.local {
+            let mut remap = OsString::from("--remap-path-prefix=");
+            remap.push(&local.root);
+            remap.push("=.");
+            staged.push(remap);
+        }
         for name in self.outputs(&self.out_dir) {
             remove(&self.out_dir.join(name));
         }
@@ -1100,7 +1112,8 @@ impl Compilation {
                     value
                         .as_deref()
                         .is_some_and(|value| value.contains(WORKSPACE))
-                }));
+                })
+                || self.compiled_in(files, &names)?);
         if own {
             return fs::remove_dir_all(staging);
         }
@@ -1125,6 +1138,33 @@ impl Compilation {
             staging,
             |entry| intact(&entry.join("files"), &meta),
         )
+    }
+
+    /// Whether a file of `names` in `files`, of one of the workspace's own
+    /// crates, holds the workspace's directory: a proc-macro that reads
+    /// `CARGO_MANIFEST_DIR` as it runs and writes it as a literal leaves
+    /// no `env-dep` line. The linker's by-products (`.pdb`, `.exp`) are not
+    /// looked at: it records there where it ran, which no program reads.
+    fn compiled_in(&self, files: &Path, names: &[String]) -> std::io::Result<bool> {
+        let Some(root) = self.local.as_ref().and_then(|local| local.root.to_str()) else {
+            return Ok(false);
+        };
+        let slashed = root.replace('\\', "/");
+        let [plain, escaped, _] = spellings(root);
+        for name in names {
+            let extension = Path::new(name).extension();
+            if extension.is_some_and(|extension| extension == "pdb" || extension == "exp") {
+                continue;
+            }
+            let bytes = fs::read(files.join(name))?;
+            if [&plain, &escaped, &slashed]
+                .iter()
+                .any(|path| holds(&bytes, path.as_bytes()))
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// The variables and files a compilation read, from its dep-info: each
@@ -1587,6 +1627,16 @@ fn externs(args: &[OsString]) -> Vec<PathBuf> {
                 .map(|(_, path)| PathBuf::from(path))
         })
         .collect()
+}
+
+/// Whether `needle`, which is not empty, is in `bytes`.
+fn holds(bytes: &[u8], needle: &[u8]) -> bool {
+    needle.first().is_some_and(|first| {
+        bytes
+            .iter()
+            .enumerate()
+            .any(|(at, byte)| byte == first && bytes[at..].starts_with(needle))
+    })
 }
 
 /// The files the `-l static=` libraries of `args` may be, in every `-L`

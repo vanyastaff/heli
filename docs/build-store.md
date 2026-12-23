@@ -987,7 +987,15 @@ sources being mutable asks for:
 - **A crate that compiles a path of its worktree in is not shared.** Its
   dep-info says so (`# env-dep:CARGO_MANIFEST_DIR=...`): the files its
   tests read are another worktree's. `CARGO_MANIFEST_DIR` is not part of
-  the key for that reason.
+  the key for that reason. A proc-macro that reads the variable as it runs
+  and writes the path as a literal leaves no such line, so what rustc wrote
+  is searched for the workspace's directory too, and not published when it
+  is there (the linker's `.pdb` and `.exp` are not searched: it records
+  there where it ran).
+- **Paths rustc records of its own accord** (debug information, `file!`)
+  are written relative: the wrapper gives rustc
+  `--remap-path-prefix=<workspace>=.`, so that a backtrace or a debugger in
+  one worktree does not lead into another's.
 - **Incremental compilations are shared**, since cargo compiles every
   local crate so. A hit compiles nothing and leaves no incremental cache;
   the first change compiles the crate whole.
@@ -1021,7 +1029,8 @@ cost what heli spends on them.
 
 What the same sources do not cover: a file git ignores that a proc-macro
 or a build script reads (an `.env`), a path a proc-macro compiles in from
-its own environment, and what a build script asks git without watching a
+its own environment in a form the search does not know (compressed, hashed,
+or another spelling of the directory), and what a build script asks git without watching a
 file: two worktrees with the same files may be on different commits. A run heli cannot key (outside a git repository, or with
 `exec`) shares no local crate.
 
