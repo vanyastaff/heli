@@ -64,6 +64,16 @@ Fixes from a review of 0.0.7–0.0.11. After upgrading, run
 - **A daemon slow to start was given up on after 5 s**, and the command ran
   outside the pool (and `self-upgrade` failed) on loaded hosts. A start now
   waits up to 30 s while the daemon it launched still runs.
+- **A daemon slow to take a run was given up on after 5 s.** On a loaded
+  host a call failed with "the heli daemon did not take the run: IPC
+  deadline expired" and ran its command itself, beside the daemon's runs.
+  The daemon now acknowledges a run as soon as it has read it, before it
+  admits it; a daemon that says nothing still gets 5 s.
+- **Memory counted as always short on small machines.** The default low
+  watermark was at least 6 GB whatever the RAM, so on 8 or 16 GB (and a
+  7 GB CI runner) slots were withheld and runs held from the first sample.
+  The 6 GB floor is now at most a quarter of RAM and the 4 GB band at most
+  an eighth; machines of 32 GB and more keep the old values.
 
 ### Added
 

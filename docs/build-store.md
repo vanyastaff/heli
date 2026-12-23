@@ -1184,9 +1184,10 @@ it after client or daemon loss. Direct fallback uses a separate guardian
 too, preserves the prepared execution context and raw stdio, and never
 falls back to the original shared Cargo home. Invalid snapshots are terminal
 errors. Protocol 2 prevents silent execution by a daemon that does not honor
-this contract. A `Preparing` response acknowledges a live daemon before
-potentially expensive validation, without treating validation as a failed
-five-second connection handshake.
+this contract. A `Preparing` response, the daemon's first answer to every
+run, acknowledges a live daemon before admission and potentially expensive
+validation, without treating either as a failed five-second connection
+handshake.
 
 Explicit dependency GC tries exclusive epoch leases without waiting for
 builds. It may retire an unleased epoch while another epoch remains active;

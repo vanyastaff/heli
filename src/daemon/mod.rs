@@ -202,6 +202,7 @@ pub fn main() -> ! {
         handing_over: AtomicBool::new(false),
         handed_over,
         known_holders: Mutex::new(std::collections::BTreeMap::new()),
+        reply_delay: config.seam().run_reply_delay_ms.map(Duration::from_millis),
     });
     {
         let daemon = Arc::clone(&daemon);
@@ -471,6 +472,9 @@ struct Daemon {
     /// before it spawned `cargo-heli.exe`, and only waits), and the guardian
     /// of an exec whose command slot the broker counts.
     known_holders: Mutex<std::collections::BTreeMap<u32, usize>>,
+    /// How long it waits before it answers a run: the test seam's
+    /// `run_reply_delay_ms`, for a daemon as slow as one on a loaded host.
+    reply_delay: Option<Duration>,
 }
 
 /// Keeps a process among the known holders of the host pool until it drops.
@@ -684,20 +688,22 @@ impl Daemon {
     }
 
     fn run(&self, mut stream: Stream, request: RunRequest) {
-        let _wrapper = self.track_wrapper(&stream, &request);
-        let (serving, retiring) = self.serving();
-        if (request.dependency_epoch.is_some()
-            || matches!(
-                request.cache,
-                crate::protocol::Cache::On
-                    | crate::protocol::Cache::Live
-                    | crate::protocol::Cache::Refresh
-            ))
-            && request.reads_spawned
-            && protocol::write_message(&mut stream, &Reply::Preparing).is_err()
+        // Acknowledged before anything that may take a while: the client
+        // gives a daemon that says nothing 5 s, and on a loaded host the
+        // admission below (a process walk, the registry, the result store)
+        // has taken longer, when the call ran its command itself beside the
+        // daemon's runs. Only a client that reads `Spawned` reads this.
+        if request.reads_spawned && protocol::write_message(&mut stream, &Reply::Preparing).is_err()
         {
             return;
         }
+        // A test makes the daemon as slow to take a run as one on a loaded
+        // host.
+        if let Some(delay) = self.reply_delay {
+            std::thread::sleep(delay);
+        }
+        let _wrapper = self.track_wrapper(&stream, &request);
+        let (serving, retiring) = self.serving();
         // Own the immutable inputs before result lookup or metadata probes.
         // Keep ownership through queueing, learning and the final key reread.
         let epoch = match request.dependency_epoch.as_ref() {

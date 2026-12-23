@@ -790,6 +790,34 @@ fn a_call_waits_past_5_s_for_a_daemon_that_is_slow_to_listen() {
     assert!(fixture.daemon_pid().is_some(), "the daemon runs");
 }
 
+/// A daemon slow to take a run, as one on a loaded host is (it answered the
+/// handshake, so it is there), is waited for past 5 s: the call runs
+/// through it, and does not fail with "the heli daemon did not take the
+/// run: IPC deadline expired" or run the command itself.
+#[test]
+fn a_call_waits_past_5_s_for_a_daemon_slow_to_take_the_run() {
+    let fixture = Fixture::new("basic");
+    fixture.configure("[test]\nrun_reply_delay_ms = 7000\n");
+    fixture.start_daemon();
+    let echo = fixture.echo_args();
+    let started = std::time::Instant::now();
+    let output = fixture
+        .heli(["exec", "--"])
+        .arg(&echo)
+        .output()
+        .expect("run heli");
+    assert_success(&output, "cargo heli exec");
+    assert_eq!(
+        support::without_footer_or_slot_note(&output.stderr),
+        "echo-args: stderr\n",
+        "ran through the daemon, with no fallback warning"
+    );
+    assert!(
+        started.elapsed() >= std::time::Duration::from_secs(7),
+        "the daemon answered only after its delay"
+    );
+}
+
 /// A daemon that finds the state directory's lock held by one still going
 /// away (a killed daemon holds it until its process is gone, after its
 /// endpoint has gone) exits 3; nothing would listen, so the start tries

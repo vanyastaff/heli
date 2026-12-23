@@ -320,6 +320,9 @@ pub struct Seam {
     /// How long the daemon waits, once ready, before it listens, in
     /// milliseconds: a daemon as slow to start as one on a loaded host.
     pub start_delay_ms: Option<u64>,
+    /// How long the daemon waits before it answers a run, in milliseconds:
+    /// a daemon as slow to take a run as one on a loaded host.
+    pub run_reply_delay_ms: Option<u64>,
 }
 
 /// Memory figures in megabytes, injected for tests.
