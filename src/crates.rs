@@ -1607,6 +1607,14 @@ fn rustc_version(crates: &Path, rustc: &Path) -> Option<Vec<u8>> {
 
 fn rustc_version_cache_path(crates: &Path, rustc: &Path) -> Option<PathBuf> {
     let canonical = fs::canonicalize(rustc).unwrap_or_else(|_| rustc.to_path_buf());
+    // rustup's proxy is one file for every toolchain (a link to rustup, on
+    // Windows a copy of it): `RUSTUP_TOOLCHAIN` and the directory's
+    // override choose, which its path, size and time do not tell. A
+    // toolchain's own `bin` holds no rustup.
+    let proxy = format!("rustup{}", std::env::consts::EXE_SUFFIX);
+    if canonical.with_file_name(proxy).exists() {
+        return None;
+    }
     let meta = fs::metadata(&canonical).ok()?;
     let mtime = meta
         .modified()
@@ -2172,8 +2180,25 @@ mod tests {
         );
         let cache_file = rustc_version_cache_path(&crates, &rustc).expect("cache path");
         assert!(cache_file.is_file(), "version cache file should be written");
+        // What the cache holds is what is answered: rustc is not asked.
+        fs::write(&cache_file, "rustc cached").unwrap();
         let second = rustc_version(&crates, &rustc).expect("cached rustc -vV");
-        assert_eq!(first, second);
+        assert_eq!(second, b"rustc cached");
+    }
+
+    /// The `rustc` beside `rustup` is rustup itself under another name:
+    /// which toolchain it runs is not told by the file, so nothing is
+    /// cached for it.
+    #[test]
+    fn a_rustup_proxy_is_not_cached() {
+        let dir = crate::test_tmp::tempdir();
+        let suffix = std::env::consts::EXE_SUFFIX;
+        let rustc = dir.path().join(format!("rustc{suffix}"));
+        fs::write(&rustc, "proxy").unwrap();
+        let crates = dir.path().join(".crates");
+        assert!(rustc_version_cache_path(&crates, &rustc).is_some());
+        fs::write(dir.path().join(format!("rustup{suffix}")), "rustup").unwrap();
+        assert_eq!(rustc_version_cache_path(&crates, &rustc), None);
     }
 
     #[test]
