@@ -16,7 +16,7 @@
 //!   directory's path replaced by a placeholder, the content of each crate
 //!   it is compiled against (`--extern`), the package's own `CARGO_*`
 //!   variables and `OUT_DIR`, what its build script generated in `OUT_DIR`,
-//!   and the variables the build script set for the compiler;
+//!   the static libraries it bundles (`-l static=`), and the variables the build script set for the compiler;
 //! - **an entry** in `<store>/.crates/`, on the build directory's volume,
 //!   never changed once published: a key has one for each set of values and
 //!   files its compilations read, listed in `.crates/.variants/<key>`. It holds the files rustc wrote (`.rlib`, `.rmeta`, a proc-macro's
@@ -746,6 +746,12 @@ impl Compilation {
         // crate to the compiler.
         for path in externs(args) {
             field("extern", digest_of(&path)?.as_bytes());
+        }
+        // The static libraries bundled into what it writes, which rustc's
+        // dep-info does not name.
+        for (path, digest) in static_libraries(args)? {
+            field("native", self.placeheld(&path).as_bytes());
+            field("digest", digest.as_bytes());
         }
         let mut vars: Vec<(String, String)> = std::env::vars_os()
             .filter_map(|(name, value)| Some((name.into_string().ok()?, value.into_string().ok()?)))
@@ -1543,6 +1549,67 @@ fn externs(args: &[OsString]) -> Vec<PathBuf> {
         .collect()
 }
 
+/// The files the `-l static=` libraries of `args` may be, in every `-L`
+/// directory rustc searches for them, each with its digest. `None` when one
+/// is in none of them: the compiler may find it where nothing here looks,
+/// so the compilation is not one to share.
+fn static_libraries(args: &[OsString]) -> Option<Vec<(String, String)>> {
+    // `-l X` and `-lX`.
+    let values = |flag: &'static str| {
+        args.iter().enumerate().filter_map(move |(at, arg)| {
+            let rest = arg.to_str()?.strip_prefix(flag)?;
+            if rest.is_empty() {
+                args.get(at + 1)?.to_str()
+            } else {
+                Some(rest)
+            }
+        })
+    };
+    let dirs: Vec<&Path> = values("-L")
+        .filter_map(|search| match search.split_once('=') {
+            Some(("native" | "all", dir)) => Some(dir),
+            // Where rustc looks for crates and frameworks.
+            Some(("dependency" | "crate" | "framework", _)) => None,
+            _ => Some(search),
+        })
+        .map(Path::new)
+        .collect();
+    let mut found = Vec::new();
+    // `[KIND[:MODIFIERS]=]NAME[:RENAME]`
+    for library in values("-l") {
+        let Some((kind, name)) = library.split_once('=') else {
+            continue;
+        };
+        let (kind, modifiers) = kind.split_once(':').unwrap_or((kind, ""));
+        if kind != "static" {
+            continue;
+        }
+        let files = if modifiers.split(',').any(|one| one == "+verbatim") {
+            vec![name.split(':').next()?.to_owned()]
+        } else {
+            let name = name.split(':').next()?;
+            vec![
+                format!("lib{name}.a"),
+                format!("{name}.lib"),
+                format!("lib{name}.lib"),
+            ]
+        };
+        let before = found.len();
+        for dir in &dirs {
+            for file in &files {
+                let path = dir.join(file);
+                if path.is_file() {
+                    found.push((path.to_string_lossy().into_owned(), digest_of(&path)?));
+                }
+            }
+        }
+        if found.len() == before {
+            return None;
+        }
+    }
+    Some(found)
+}
+
 /// Removes the file at `path`, if there is one: what is written there next
 /// never goes through a link into an entry.
 fn remove(path: &Path) {
@@ -1905,6 +1972,47 @@ mod tests {
             build_dir(&outside.join("memchr").join("a65c9359e7f3216b").join("out")),
             None
         );
+    }
+
+    /// A `-l static=` library is bundled into the rlib, and rustc's
+    /// dep-info does not name it: its content is part of the key, and a
+    /// compilation whose library is not found is not shared.
+    #[test]
+    fn a_static_native_library_is_part_of_the_key() {
+        let dir = crate::test_tmp::tempdir();
+        let libs = dir.path().join("libs");
+        fs::create_dir_all(&libs).unwrap();
+        let sources = dir.path().join("pkg");
+        let compilation = Compilation {
+            crate_name: "pkg".to_owned(),
+            extra: String::new(),
+            check: false,
+            script: false,
+            out_dir: dir.path().join("out"),
+            build: dir.path().join("c2").join("bc1f29c69ee791"),
+            crates: dir.path().join(".crates"),
+            sources,
+            local: None,
+        };
+        let search = format!("native={}", libs.display());
+        for (link, file) in [
+            ("static=foo", "libfoo.a"),
+            ("static:+whole-archive=foo", "foo.lib"),
+            ("static:+verbatim=odd.name", "odd.name"),
+        ] {
+            let args = args(&["-L", &search, "-l", link]);
+            let rustc = Path::new("rustc");
+            assert_eq!(compilation.key(rustc, &args), None, "{link}: no library");
+            fs::write(libs.join(file), "one").unwrap();
+            let first = compilation.key(rustc, &args).expect("a key");
+            assert_eq!(compilation.key(rustc, &args), Some(first.clone()));
+            fs::write(libs.join(file), "two").unwrap();
+            assert_ne!(compilation.key(rustc, &args), Some(first), "{link}");
+            fs::remove_file(libs.join(file)).unwrap();
+        }
+        // A library linked dynamically is not part of what is written.
+        let dynamic = args(&["-l", "dylib=absent"]);
+        assert!(compilation.key(Path::new("rustc"), &dynamic).is_some());
     }
 
     /// cargo 1.100 names a build script's files for the crate alone

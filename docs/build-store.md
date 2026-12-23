@@ -791,7 +791,12 @@ Its key is a BLAKE3 digest of what decides the output: `rustc -vV`, the
 arguments with the build directory replaced by a placeholder, the digest
 of every `--extern` file, cargo's `CARGO_PKG_*`, `CARGO_MANIFEST_*` and
 `CARGO_CRATE_NAME` variables, the variables the package's build script set
-for the compiler, and the digests of the files in its `OUT_DIR`. The
+for the compiler, the digests of the files in its `OUT_DIR`, and the
+digests of its static native libraries (`-l static=`), from the `-L`
+directories: rustc bundles them into the `.rlib` without naming them in
+the dep-info, and a library found in none of those directories leaves the
+compilation unshared. A library linked only by a `#[link(kind = "static")]`
+attribute, with no `-l`, is not seen. The
 metadata hash cargo puts in each file name is the same in every worktree
 for the same crate, version, features and profile, so the names match.
 
