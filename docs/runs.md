@@ -389,6 +389,9 @@ the rule "one writing agent per worktree" stays.
   `.git`, else the working directory. Worktrees are compared by canonical
   path, so another spelling of the same directory (on Windows, another case)
   is the same worktree.
+- **Handover.** The lock holds across a handover ([daemon](daemon.md),
+  "Handover"): a run of the new daemon waits for the conflicting runs the
+  retiring one still serves in its worktree.
 - **Order.** Runs take their turns in the order the daemon admitted them: a
   run waits for the runs admitted before it in the same worktree that
   conflict with it. Two runs conflict when either is exclusive, or when

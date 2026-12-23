@@ -127,6 +127,14 @@ finds it busy and a retiring daemon alive starts the new daemon as when
 there is no pipe, and the new daemon creates its instances of that pipe
 instead of a first one, only while a retiring daemon lives.
 
+The worktree lock ([runs](runs.md), "Worktree lock") holds across the
+two: the retiring record lists each run's worktree, class and, for a keyed
+run, a digest of the source state it was admitted with, and a run of the
+new daemon waits for those in its worktree that conflict with it, saying
+so on stderr and in `status` (`waiting_for`). It looks again every 200 ms.
+A retiring daemon that cannot write its record holds nothing for the new
+one, and says so in its log.
+
 Each broker counts only its own runs, and sees the other's as bare cargo,
 so shares are approximate until the old runs end. A client of the same
 command as an old run in flight starts a run of its own on the new daemon,

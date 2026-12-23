@@ -228,3 +228,41 @@ fn restart_replaces_the_daemon() {
         "{stderr}"
     );
 }
+
+/// The worktree lock holds across a handover: a `fmt` handed to the new
+/// daemon waits for the run the retiring one still serves in the same
+/// worktree, names it, and runs once it has ended.
+#[test]
+fn a_new_daemons_fmt_waits_for_a_retiring_daemons_run() {
+    let fixture = Fixture::new("basic");
+    let gate = fixture.path("gate");
+    let (call, pid) = gated_run(&fixture, &gate);
+    let held = runs(&fixture.status())[0]["id"]
+        .as_str()
+        .expect("an id")
+        .to_owned();
+    let output = fixture.heli(["stop"]).output().expect("run heli stop");
+    assert_success(&output, "cargo heli stop");
+    fixture.wait_for_status("the daemon to hand over", |status| {
+        status["daemon"].is_null() && status["retiring"][0]["pid"] == pid
+    });
+
+    let fmt = std::cell::RefCell::new(start(
+        fixture.heli(["fmt"]).env("CARGO", fixture.echo_args()),
+    ));
+    let ended = || fmt.borrow_mut().try_wait().expect("poll fmt").is_some();
+    let status = fixture.wait_for_status("the fmt to wait, or to end", |status| {
+        runs(status)
+            .iter()
+            .any(|run| run["waiting_for"] == serde_json::json!([held]))
+            || ended()
+    });
+    assert!(!ended(), "fmt ran beside the run in flight: {status}");
+
+    std::fs::write(&gate, "").expect("open the gate");
+    assert_success(&finish(call), "the run in flight");
+    let output = finish(fmt.into_inner());
+    assert_success(&output, "cargo heli fmt");
+    let stderr = text(&output.stderr);
+    assert!(stderr.contains(&held), "{stderr}");
+}

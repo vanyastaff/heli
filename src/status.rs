@@ -83,6 +83,8 @@
 //! evicted anything (docs/build-store.md#eviction): when, and each victim's
 //! `path`, `tier` and `bytes`; `null` before the first.
 
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 
 use crate::class::Class;
@@ -163,6 +165,11 @@ pub struct Retiring {
     /// the host pool itself, or it is older than this count).
     #[serde(default)]
     pub held_slots: Option<u32>,
+    /// The source state each keyed run in flight was admitted with, by run
+    /// id: for the worktree lock of the daemon that took over. Only in the
+    /// retiring record; `status` leaves it out.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub sources: BTreeMap<String, String>,
 }
 
 /// Slots missing from the host pool that the daemon cannot give back yet,

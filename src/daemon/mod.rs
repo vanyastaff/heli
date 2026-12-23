@@ -85,7 +85,7 @@ use events::Events;
 use governor::Governor;
 use key::Key;
 use live::Live;
-use registry::{Admission, Attached, Command, Registry, RunIds, Same};
+use registry::{Admission, Attached, Command, Elsewhere, Registry, RunIds, Same};
 use results::{Admitted, Before};
 use test_run::TestRun;
 
@@ -734,7 +734,14 @@ impl Daemon {
         match admission {
             // A run that waits for nothing keeps its key: its tree is the
             // one just snapshotted.
-            Admission::New { id, waits } => {
+            Admission::New { id, mut waits } => {
+                // The runs a retiring daemon still serves hold their
+                // worktrees as this daemon's own would.
+                let held = self.held_elsewhere(id);
+                if !held.is_empty() {
+                    self.registry.held_elsewhere(id, held);
+                    waits = true;
+                }
                 let key = key.filter(|_| !waits);
                 self.start(
                     stream,
@@ -761,6 +768,25 @@ impl Daemon {
         // The client heard how its run ended (or left) before a retiring
         // daemon may exit.
         drop(serving);
+    }
+
+    /// The runs of retiring daemons that run `id`, just admitted, has to
+    /// wait for at its worktree's lock.
+    fn held_elsewhere(&self, id: RunId) -> Vec<Elsewhere> {
+        let Some(claim) = self.registry.claim(id) else {
+            return Vec::new();
+        };
+        retiring::runs_elsewhere(&self.retiring_dir)
+            .into_iter()
+            .filter(|(record, run)| {
+                claim.conflicts(run, record.sources.get(&run.id).map(String::as_str))
+            })
+            .map(|(record, listed)| Elsewhere {
+                daemon: record.pid,
+                run: listed.id.clone(),
+                listed,
+            })
+            .collect()
     }
 
     /// Follows run `run.id`, already in flight, for the client on `stream`,
@@ -870,8 +896,12 @@ impl Daemon {
         };
         // The worktree lock: its clients hear which runs it waits for, if
         // any.
-        self.registry
-            .wait_for_worktree(id, |runs| live.waiting(runs));
+        self.registry.wait_for_worktree(
+            id,
+            retiring::LOOK,
+            |held| retiring::still_held(&self.retiring_dir, held),
+            |runs| live.waiting(runs),
+        );
         if self.registry.cancelled(id) {
             let exit = self.registry.end(id, NEVER_STARTED, None);
             live.end(Reply::exited(exit));
@@ -1208,7 +1238,10 @@ impl Daemon {
     fn status(&self) -> Status {
         let place = session::here();
         let pool = self.pool.status();
-        let retiring = retiring::live(&self.retiring_dir);
+        let mut retiring = retiring::live(&self.retiring_dir);
+        for record in &mut retiring {
+            record.sources.clear();
+        }
         let external = self.external_slots(&retiring);
         Status {
             schema: status::SCHEMA,
@@ -1326,6 +1359,7 @@ impl Daemon {
             since: clock::now(),
             runs,
             held_slots: self.held_slots(),
+            sources: self.registry.sources(),
         };
         let in_flight = || -> Vec<status::Run> {
             self.runs()
@@ -1387,6 +1421,7 @@ impl Daemon {
                     runs = now;
                     first.runs = runs.clone();
                     first.held_slots = held;
+                    first.sources = self.registry.sources();
                     if let Err(error) = handover.update(&first) {
                         self.log
                             .write(&format!("cannot write the retiring record: {error}"));

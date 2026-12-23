@@ -22,6 +22,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use super::registry::Elsewhere;
 use crate::status;
 
 /// How often a retiring daemon looks for cancel requests.
@@ -121,6 +122,38 @@ pub fn live(dir: &Path) -> Vec<Record> {
     records
 }
 
+/// The runs that retiring daemons other than this process had in flight in
+/// `dir`, which hold their worktrees (`super::registry::Elsewhere`).
+pub fn runs_elsewhere(dir: &Path) -> Vec<(Record, status::Run)> {
+    live(dir)
+        .into_iter()
+        .filter(|record| record.pid != std::process::id())
+        .flat_map(|record| {
+            record
+                .runs
+                .clone()
+                .into_iter()
+                .map(move |run| (record.clone(), run))
+        })
+        .collect()
+}
+
+/// Those of `held` that a retiring daemon in `dir` still has in flight. A
+/// daemon that lives but whose record cannot be read just now still has
+/// them.
+pub fn still_held(dir: &Path, held: &[Elsewhere]) -> Vec<Elsewhere> {
+    let records = live(dir);
+    held.iter()
+        .filter(
+            |held| match records.iter().find(|record| record.pid == held.daemon) {
+                Some(record) => record.runs.iter().any(|run| run.id == held.run),
+                None => lives(dir, held.daemon),
+            },
+        )
+        .cloned()
+        .collect()
+}
+
 /// Asks retiring daemon `pid` in `dir` to cancel `run`.
 pub fn ask_cancel(dir: &Path, pid: u32, run: &str) -> io::Result<()> {
     File::create(dir.join(format!("{pid}.cancel-{run}"))).map(drop)
@@ -165,6 +198,7 @@ mod tests {
             since: 10,
             runs: Vec::new(),
             held_slots: None,
+            sources: Default::default(),
         }
     }
 

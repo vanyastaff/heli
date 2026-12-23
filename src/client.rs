@@ -886,8 +886,12 @@ fn query_status_at(locations: &Locations) -> Result<Status, String> {
     let Some(mut stream) = reach(locations, None)? else {
         // A daemon that handed over may still serve its runs, with no new
         // daemon yet (docs/daemon.md, "Handover").
+        let mut retiring = crate::daemon::retiring::live(&locations.retiring_dir());
+        for record in &mut retiring {
+            record.sources.clear();
+        }
         return Ok(Status {
-            retiring: crate::daemon::retiring::live(&locations.retiring_dir()),
+            retiring,
             ..Status::without_daemon()
         });
     };

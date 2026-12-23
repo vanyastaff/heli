@@ -57,6 +57,12 @@
 //! so two spellings of one directory (on Windows, in another case) share
 //! one lock.
 //!
+//! The lock holds across a handover (`super::retiring`): a run of the new
+//! daemon also waits for the runs a retiring daemon still had in flight in
+//! its worktree when it was admitted and conflicts with ([`Claim`]). Those
+//! only ever end, and a retiring daemon admits none, so no wait can close a
+//! cycle through them either.
+//!
 //! A nested run, asked for from inside another heli run, never waits: the
 //! run around it may hold the lock, and would then wait for it forever
 //! (`cargo heli exec -- cargo heli fmt`). It still takes its turn, so later
@@ -188,6 +194,49 @@ pub struct Kind {
     pub rerun_of: Option<String>,
 }
 
+/// What a run holds, or waits to hold, of its worktree's lock: what a run
+/// of a retiring daemon is checked against (the module docs).
+pub struct Claim {
+    lock: PathBuf,
+    exclusive: bool,
+    source: Option<String>,
+}
+
+impl Claim {
+    /// Whether `run`, whose source state was `source`, conflicts with this
+    /// claim, as two runs of one daemon would. A class this build does not
+    /// know counts as exclusive.
+    pub fn conflicts(&self, run: &status::Run, source: Option<&str>) -> bool {
+        let exclusive = self.exclusive
+            || run
+                .class
+                .is_none_or(|class| class.worktree_lock() == Access::Exclusive);
+        let diverged =
+            matches!((source, &self.source), (Some(theirs), Some(ours)) if theirs != ours);
+        if !exclusive && !diverged {
+            return false;
+        }
+        let theirs = Path::new(&run.worktree);
+        std::fs::canonicalize(theirs).unwrap_or_else(|_| theirs.to_path_buf()) == self.lock
+    }
+}
+
+/// A run of a retiring daemon that a run of this one waits for.
+#[derive(Debug, Clone)]
+pub struct Elsewhere {
+    /// The retiring daemon's process id.
+    pub daemon: u32,
+    /// The run's id.
+    pub run: String,
+    /// It as that daemon's record lists it.
+    pub listed: status::Run,
+}
+
+/// The digest of the source state `source`, to tell it from others.
+fn source_digest(source: &Snapshot) -> String {
+    blake3::hash(source.identity()).to_hex().to_string()
+}
+
 struct Entry {
     worktree: PathBuf,
     /// The worktree as the lock tells worktrees apart: its canonical path.
@@ -226,6 +275,8 @@ struct Entry {
     cancelled: bool,
     /// Why the daemon cancelled it for having no client, when it did.
     detached_cancel: Option<Detached>,
+    /// The runs of retiring daemons it waits for.
+    elsewhere: Vec<Elsewhere>,
     state: State,
 }
 
@@ -504,6 +555,7 @@ impl Registry {
                 demoted: false,
                 cancelled: false,
                 detached_cancel: None,
+                elsewhere: Vec::new(),
                 state: State::Telling,
             },
         );
@@ -543,27 +595,87 @@ impl Registry {
         }
     }
 
+    /// What run `id` claims of its worktree's lock; `None` for a nested
+    /// run, which waits for nobody.
+    pub fn claim(&self, id: RunId) -> Option<Claim> {
+        let inner = self.lock();
+        let entry = inner.runs.get(&id).filter(|entry| !entry.nested)?;
+        Some(Claim {
+            lock: entry.lock.clone(),
+            exclusive: entry.class.worktree_lock() == Access::Exclusive,
+            source: entry.admitted_source.as_ref().map(source_digest),
+        })
+    }
+
+    /// The source state each keyed run in flight was admitted with, for the
+    /// retiring record.
+    pub fn sources(&self) -> BTreeMap<String, String> {
+        self.lock()
+            .runs
+            .iter()
+            .filter(|(_, entry)| entry.state.in_flight())
+            .filter_map(|(id, entry)| {
+                let source = entry.admitted_source.as_ref()?;
+                Some((id.to_string(), source_digest(source)))
+            })
+            .collect()
+    }
+
+    /// Run `id`, just admitted, also waits for `held`, runs of retiring
+    /// daemons. Like any run that waits, it is keyed again afterwards.
+    pub fn held_elsewhere(&self, id: RunId, held: Vec<Elsewhere>) {
+        if let Some(entry) = self.lock().runs.get_mut(&id) {
+            entry.elsewhere = held;
+            entry.settled = false;
+        }
+    }
+
     /// Waits for run `id`'s turn at its worktree's lock (see the module
     /// docs), or until it is cancelled. When it has to wait, `waiting`
-    /// first gets the runs it waits for, called with the registry unlocked.
+    /// first gets the runs it waits for, called with the registry unlocked;
+    /// `still_held` says which of those of retiring daemons are still in
+    /// flight, asked every `look` while there are any.
     ///
     /// The runs a run waits for are all admitted before it, so they only
     /// ever leave: a run that waits has waited since its admission.
-    pub fn wait_for_worktree(&self, id: RunId, waiting: impl FnOnce(Vec<status::Run>)) {
+    pub fn wait_for_worktree(
+        &self,
+        id: RunId,
+        look: Duration,
+        still_held: impl Fn(&[Elsewhere]) -> Vec<Elsewhere>,
+        waiting: impl FnOnce(Vec<status::Run>),
+    ) {
         let inner = self.lock();
         let blockers = inner.blockers(id);
-        if blockers.is_empty() {
+        let mut held = inner.elsewhere(id);
+        if blockers.is_empty() && held.is_empty() {
             return;
         }
-        let blockers = blockers.into_iter().map(|id| inner.describe(id)).collect();
+        let mut blockers: Vec<status::Run> =
+            blockers.into_iter().map(|id| inner.describe(id)).collect();
+        blockers.extend(held.iter().map(|held| held.listed.clone()));
         drop(inner);
         waiting(blockers);
         let mut inner = self.lock();
-        while !inner.blockers(id).is_empty() && !inner.cancelled(id) {
+        while !(inner.blockers(id).is_empty() && held.is_empty()) && !inner.cancelled(id) {
+            if held.is_empty() {
+                inner = self
+                    .changed
+                    .wait(inner)
+                    .unwrap_or_else(PoisonError::into_inner);
+                continue;
+            }
             inner = self
                 .changed
-                .wait(inner)
-                .unwrap_or_else(PoisonError::into_inner);
+                .wait_timeout(inner, look)
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
+            drop(inner);
+            held = still_held(&held);
+            inner = self.lock();
+            if let Some(entry) = inner.runs.get_mut(&id) {
+                entry.elsewhere.clone_from(&held);
+            }
         }
     }
 
@@ -791,6 +903,13 @@ impl Inner {
             .collect()
     }
 
+    /// The runs of retiring daemons that run `id` waits for.
+    fn elsewhere(&self, id: RunId) -> Vec<Elsewhere> {
+        self.runs
+            .get(&id)
+            .map_or_else(Vec::new, |entry| entry.elsewhere.clone())
+    }
+
     fn cancelled(&self, id: RunId) -> bool {
         self.runs.get(&id).is_some_and(|entry| entry.cancelled)
     }
@@ -798,7 +917,12 @@ impl Inner {
     /// Run `id` as `status` lists it.
     fn describe(&self, id: RunId) -> status::Run {
         let entry = &self.runs[&id];
-        let waiting_for: Vec<String> = self.blockers(id).iter().map(RunId::to_string).collect();
+        let waiting_for: Vec<String> = self
+            .blockers(id)
+            .iter()
+            .map(RunId::to_string)
+            .chain(entry.elsewhere.iter().map(|held| held.run.clone()))
+            .collect();
         let (phase, ended_at, exit) = match &entry.state {
             State::Done { exit, ended_at } => (
                 Phase::Done,
@@ -840,4 +964,40 @@ fn write_atomically(path: &Path, contents: &str) -> std::io::Result<()> {
     let temporary = path.with_extension("tmp");
     std::fs::write(&temporary, contents)?;
     std::fs::rename(&temporary, path)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use super::Claim;
+    use crate::status;
+
+    /// A retiring daemon's run conflicts with a claim on its worktree when
+    /// either is exclusive or their sources differ, and never otherwise.
+    #[test]
+    fn a_claim_conflicts_as_two_runs_of_one_daemon_would() {
+        let worktree = tempfile::tempdir().expect("a temporary directory");
+        let run = |class: &str, worktree: &std::path::Path| -> status::Run {
+            serde_json::from_value(serde_json::json!({
+                "id": "r1", "worktree": worktree, "argv": [], "class": class,
+                "phase": "running", "started_at": 0,
+            }))
+            .expect("a run")
+        };
+        let claim = |exclusive, source: Option<&str>| Claim {
+            lock: std::fs::canonicalize(worktree.path()).expect("canonical"),
+            exclusive,
+            source: source.map(str::to_owned),
+        };
+        let here = worktree.path();
+        let reads = claim(false, Some("after"));
+        assert!(!reads.conflicts(&run("exec", here), None));
+        assert!(!reads.conflicts(&run("verify", here), Some("after")));
+        assert!(reads.conflicts(&run("verify", here), Some("before")));
+        assert!(reads.conflicts(&run("mutate", here), None));
+        assert!(claim(true, None).conflicts(&run("exec", here), None));
+        let elsewhere = PathBuf::from("another-worktree");
+        assert!(!claim(true, None).conflicts(&run("mutate", &elsewhere), None));
+    }
 }
