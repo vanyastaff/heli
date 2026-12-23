@@ -4,6 +4,7 @@
 //! ```toml
 //! [pool]
 //! slots = 16   # the host pool's size; default: the number of logical CPUs
+//! link_slots = 2   # heavy links at a time, on the host; default no cap
 //!
 //! [log]
 //! runs = 200           # run logs kept; default 200

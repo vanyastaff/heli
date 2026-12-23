@@ -852,3 +852,46 @@ fn gc_removes_what_a_killed_compilation_left() {
         "a live staging was removed"
     );
 }
+
+/// A link slot is for linking: a build that finds everything it would link
+/// in the store needs none.
+#[test]
+fn a_cache_hit_takes_no_link_slot() {
+    let fixture = Fixture::new("basic");
+    let store = fixture.path("store");
+    fixture.configure(&format!(
+        "[store]\npaths = ['{}']\nshared_crates = true\n[pool]\nlink_slots = 1\n",
+        store.display()
+    ));
+    let vendor = vendor(&fixture);
+    let first = project(&fixture, "first", &vendor);
+    let second = project(&fixture, "second", &vendor);
+    heli_in(&fixture, &first, &["build", "--quiet"]);
+
+    // The only slot is another's.
+    let slots = fixture.state_dir().join("link-slots");
+    std::fs::create_dir_all(&slots).expect("create the slots");
+    let held = std::fs::File::create(slots.join("slot-0.lock")).expect("a slot");
+    held.lock().expect("hold the slot");
+
+    let mut build = fixture
+        .heli(["--cache", "off", "build", "--quiet"])
+        .current_dir(&second)
+        .env_remove("CARGO_TARGET_DIR")
+        .spawn()
+        .expect("run heli");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+    let finished = loop {
+        if let Some(status) = build.try_wait().expect("wait for heli") {
+            break Some(status);
+        }
+        if std::time::Instant::now() > deadline {
+            break None;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    };
+    drop(held);
+    let status = build.wait().expect("wait for heli");
+    assert!(finished.is_some(), "cache hits waited for a link slot");
+    assert!(status.success(), "cargo heli build: {status}");
+}

@@ -850,6 +850,19 @@ linked only by the build directory that compiled it, and by none once
 that directory is gone: the others hold copies, so it saves their time,
 not their disk.
 
+### Link slots
+
+`[pool] link_slots = <n>` lets at most `n` heavy links (a binary, test
+harness, dylib, cdylib or proc-macro) run at once on the host: the linkers
+that ignore the jobserver use every core and much memory each. heli applies
+it from the same `RUSTC_WRAPPER`, so it needs no `shared_crates`, and so it
+is **not applied where another wrapper is configured** (sccache): each run
+says so, and `doctor` does. A slot is a lock file in
+`<state>/link-slots`, held only while the compiler runs: a shared crate
+taken from the store needs none, and a wait for another's compilation of it
+holds none. A compiler that waits more than 5 seconds says who holds the
+slots, on stderr; `status` does not show them.
+
 ## Shared build scripts
 
 The build script of a registry dependency does the same work in every

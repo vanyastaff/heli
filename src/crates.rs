@@ -197,7 +197,19 @@ pub fn environment(
         return Vec::new();
     }
     let set = |name: &str| std::env::var_os(name).is_some_and(|value| !value.is_empty());
+    // `[pool] link_slots` is applied by heli's wrapper: without it the cap
+    // does not hold, which its user must be told. (A run nested in one of
+    // heli's inherits the wrapper and the slots, and is capped.)
+    let ignored = || {
+        if link_slots.is_some() && !set(LINK_SLOTS_VAR) {
+            eprintln!(
+                "cargo-heli: [pool] link_slots is not applied: a rustc wrapper is configured, \
+                 and heli's cannot take its place"
+            );
+        }
+    };
     if set("RUSTC_WRAPPER") || set("CARGO_BUILD_RUSTC_WRAPPER") {
+        ignored();
         return Vec::new();
     }
     let home = std::env::var_os("CARGO_HOME")
@@ -217,12 +229,13 @@ pub fn environment(
                 .and_then(toml::Value::as_table)
                 .is_some_and(|build| build.contains_key("rustc-wrapper"))
         });
+    if configured {
+        ignored();
+        return Vec::new();
+    }
     let Ok(program) = std::env::current_exe() else {
         return Vec::new();
     };
-    if configured {
-        return Vec::new();
-    }
     let mut variables = vec![("RUSTC_WRAPPER", program.into_os_string())];
     if config.shared_crates {
         variables.push((VAR, OsString::from("1")));
@@ -350,7 +363,6 @@ fn links(path: &Path) -> Option<u64> {
 pub fn main(args: Vec<OsString>) -> ! {
     let rustc = PathBuf::from(&args[1]);
     let rest: Vec<OsString> = args[2..].to_vec();
-    let _link_slot = is_heavy_link(&rest).then(acquire_link_slot).flatten();
     let shared = std::env::var_os(VAR).is_some_and(|value| value == "1");
     let code = if shared {
         match Compilation::of(&rest) {
@@ -383,7 +395,12 @@ fn is_heavy_link(args: &[OsString]) -> bool {
                 .split(',')
                 .any(|emitted| emitted.split('=').next() == Some("link"))
         });
-    if !emits_link {
+    // A probe (cargo asks `--print=file-names` with every `--crate-type`)
+    // writes nothing, whatever it names.
+    let probe = text
+        .iter()
+        .any(|arg| *arg == "--print" || arg.starts_with("--print="));
+    if !emits_link || probe {
         return false;
     }
     if text.contains(&"--test") {
@@ -394,34 +411,94 @@ fn is_heavy_link(args: &[OsString]) -> bool {
     })
 }
 
-/// Acquires one of `HELI_LINK_SLOTS` OS file locks in `HELI_LINK_DIR`,
-/// waiting until one is free; the OS releases the lock automatically when
-/// this process exits or is killed.
-fn acquire_link_slot() -> Option<File> {
+/// How long a wait for a link slot goes unsaid.
+const PATIENCE: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// The link slot the compiler run with `args` holds while it runs: none
+/// unless the run caps heavy links and `args` make one. It is taken around
+/// the compiler alone, after any lock on a shared crate's key: a hit links
+/// nothing, and a wait for another's compilation holds no slot.
+fn link_slot(args: &[OsString]) -> Option<File> {
+    if !is_heavy_link(args) {
+        return None;
+    }
     let slots: u32 = std::env::var(LINK_SLOTS_VAR).ok()?.parse().ok()?;
     if slots == 0 {
         return None;
     }
     let dir = PathBuf::from(std::env::var_os(LINK_DIR_VAR)?);
-    fs::create_dir_all(&dir).ok()?;
-    let start = (std::process::id() as u32) % slots;
+    let name = args
+        .iter()
+        .position(|arg| arg == "--crate-name")
+        .and_then(|at| args.get(at + 1))
+        .map_or_else(
+            || "a crate".to_owned(),
+            |name| name.to_string_lossy().into_owned(),
+        );
+    let holder = format!("{name} (pid {})", std::process::id());
+    // Said on stderr, which cargo passes on.
+    let waiting = |holders: &[String]| {
+        eprintln!(
+            "cargo-heli: {name} waits to link: all {slots} link slots ([pool] link_slots) are \
+             held, by {}",
+            holders.join(", ")
+        );
+    };
+    match acquire_link_slot(&dir, slots, &holder, PATIENCE, waiting) {
+        Ok(slot) => Some(slot),
+        Err(error) => {
+            eprintln!(
+                "cargo-heli: [pool] link_slots is not applied to {name}: cannot lock a slot in \
+                 {}: {error}",
+                dir.display()
+            );
+            None
+        }
+    }
+}
+
+/// Acquires one of the `slots` OS file locks in `dir`, waiting until one is
+/// free; the OS releases the lock automatically when this process exits or
+/// is killed. `holder` is written beside the slot taken; after `patience`,
+/// `waiting` is told once who holds them.
+fn acquire_link_slot(
+    dir: &Path,
+    slots: u32,
+    holder: &str,
+    patience: std::time::Duration,
+    mut waiting: impl FnMut(&[String]),
+) -> std::io::Result<File> {
+    fs::create_dir_all(dir)?;
+    let start = std::process::id() % slots;
+    let named = |slot: u32| dir.join(format!("slot-{slot}.holder"));
+    let since = std::time::Instant::now();
+    let mut said = false;
     loop {
         for offset in 0..slots {
             let slot = (start + offset) % slots;
-            let path = dir.join(format!("slot-{slot}.lock"));
-            let Ok(file) = File::options()
+            let file = File::options()
                 .create(true)
                 .truncate(false)
                 .write(true)
-                .open(&path)
-            else {
-                return None;
-            };
+                .open(dir.join(format!("slot-{slot}.lock")))?;
             match file.try_lock() {
-                Ok(()) => return Some(file),
+                Ok(()) => {
+                    // Only to be read by those who wait.
+                    let _ = fs::write(named(slot), holder);
+                    return Ok(file);
+                }
                 Err(fs::TryLockError::WouldBlock) => {}
-                Err(fs::TryLockError::Error(_)) => return None,
+                Err(fs::TryLockError::Error(error)) => return Err(error),
             }
+        }
+        if !said && since.elapsed() >= patience {
+            said = true;
+            let holders: Vec<String> = (0..slots)
+                .map(|slot| {
+                    fs::read_to_string(named(slot)).unwrap_or_else(|_| "unknown".to_owned())
+                })
+                .collect();
+            waiting(&holders);
         }
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
@@ -433,6 +510,7 @@ fn acquire_link_slot() -> Option<File> {
 /// (#147).
 fn plain(rustc: &Path, args: &[OsString]) -> i32 {
     unlink_shared_outputs(args);
+    let _slot = link_slot(args);
     match Command::new(rustc).args(args).status() {
         Ok(status) => code(status),
         Err(error) => {
@@ -848,6 +926,7 @@ impl Compilation {
         for name in self.outputs(&self.out_dir) {
             remove(&self.out_dir.join(name));
         }
+        let slot = link_slot(args);
         let child = Command::new(rustc)
             .args(&staged)
             .stderr(Stdio::piped())
@@ -897,6 +976,7 @@ impl Compilation {
         let Ok(status) = child.wait() else {
             return 1;
         };
+        drop(slot);
         if !status.success() {
             return code(status);
         }
@@ -2097,6 +2177,31 @@ mod tests {
     }
 
     #[test]
+    fn a_link_slot_is_waited_for_and_its_holder_named() {
+        let dir = crate::test_tmp::tempdir();
+        let none = |_: &[String]| panic!("the slot is free");
+        let held = acquire_link_slot(dir.path(), 1, "first (pid 1)", PATIENCE, none).unwrap();
+        let (told, holders) = std::sync::mpsc::channel();
+        let path = dir.path().to_path_buf();
+        let second = std::thread::spawn(move || {
+            let waiting = |holders: &[String]| told.send(holders.to_vec()).unwrap();
+            acquire_link_slot(
+                &path,
+                1,
+                "second (pid 2)",
+                std::time::Duration::ZERO,
+                waiting,
+            )
+            .map(drop)
+        });
+        let patience = std::time::Duration::from_secs(30);
+        assert_eq!(holders.recv_timeout(patience).unwrap(), ["first (pid 1)"]);
+        assert!(!second.is_finished(), "one slot was held twice");
+        drop(held);
+        second.join().unwrap().unwrap();
+    }
+
+    #[test]
     fn is_heavy_link_distinguishes_binaries_and_tests_from_checks_and_rlibs() {
         let args = |items: &[&str]| items.iter().map(OsString::from).collect::<Vec<_>>();
         assert!(is_heavy_link(&args(&[
@@ -2106,6 +2211,12 @@ mod tests {
         ])));
         assert!(is_heavy_link(&args(&["--test", "--emit=dep-info,link"])));
         assert!(is_heavy_link(&args(&["--crate-type", "proc-macro"])));
+        assert!(!is_heavy_link(&args(&[
+            "-",
+            "--crate-type",
+            "bin",
+            "--print=file-names"
+        ])));
         assert!(!is_heavy_link(&args(&[
             "--crate-type",
             "lib",
