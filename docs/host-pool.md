@@ -268,7 +268,9 @@ nextest's `-E`), short `-p` lists, and `--priority background` for sweeps.
   `CommitLimit − CommitTotal`), Linux `MemAvailable` in `/proc/meminfo`,
   macOS `host_statistics64`.
   - Below the low watermark (default: 10 % of RAM or 6 GB, whichever is
-    larger), it withholds slots: one per sample, down to 1 slot left.
+    larger, but 6 GB at most a quarter of RAM, so that a small machine
+    such as a 7 GB CI runner does not count as always short; the high
+    watermark is 4 GB above it, at most an eighth of RAM), it withholds slots: one per sample, down to 1 slot left.
     Available commit below the low watermark counts as pressure too.
   - With no slot free it waits for one in line with the processes on the
     pool, since a take that never waits loses every released slot to them.

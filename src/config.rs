@@ -11,8 +11,8 @@
 //! bytes = 2147483648   # their total size; default 2 GiB
 //!
 //! [memory]     # the memory governor's watermarks, in megabytes (2^20 bytes)
-//! low_watermark_mb = 6144    # default: the larger of 10 % of RAM and 6 GB
-//! high_watermark_mb = 10240  # default: the low watermark plus 4 GB
+//! low_watermark_mb = 6144    # default: the larger of 10 % of RAM and 6 GB (at most a quarter of RAM)
+//! high_watermark_mb = 10240  # default: the low watermark plus 4 GB (at most an eighth of RAM)
 //!
 //! [event_log]
 //! max_kb = 1024   # the event log's size before it rotates

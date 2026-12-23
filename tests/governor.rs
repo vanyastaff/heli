@@ -29,7 +29,8 @@ const ABOVE_HIGH: u64 = 10_650;
 
 /// Without injected figures, `status` shows the machine's memory: some
 /// available, no more than its RAM, available commit on Windows only, and
-/// the default watermarks 4 GB apart, the low one at least 6 GB.
+/// the default watermarks: the low one at least 6 GB or a quarter of RAM,
+/// the high one 4 GB or an eighth of RAM above it.
 #[test]
 fn status_shows_the_machines_memory() {
     let fixture = Fixture::new("basic");
@@ -51,8 +52,8 @@ fn status_shows_the_machines_memory() {
         "{memory}"
     );
     let (low, high) = (figure("low_watermark"), figure("high_watermark"));
-    assert!(low >= 6 << 30, "{memory}");
-    assert_eq!(high - low, 4 << 30, "{memory}");
+    assert!(low >= (6 << 30).min(total / 4), "{memory}");
+    assert_eq!(high - low, (4 << 30).min(total / 8), "{memory}");
 }
 
 /// `cargo heli status` prints the memory on a line of its own.
@@ -191,6 +192,26 @@ fn low_memory_withholds_a_slot_per_sample_and_leaves_one() {
         withheld,
         [(json!(1), json!(2000 * MB)), (json!(2), json!(1999 * MB))]
     );
+}
+
+/// A small machine with half its memory available is not short: a 7 GB
+/// macOS CI runner with 3.8 GB available counted as short against a fixed
+/// 6 GB floor, so slots were withheld and runs held from the first sample.
+#[test]
+fn a_small_machine_with_memory_to_spare_is_not_short() {
+    let fixture = Fixture::new("basic");
+    fixture.configure("[pool]\nslots = 3\n");
+    fixture.set_clock(0);
+    let memory = Memory {
+        total_mb: 7_168,
+        available_mb: 3_800,
+        commit_available_mb: None,
+    };
+    fixture.inject_memory(memory);
+    fixture.start_daemon();
+    assert_eq!(wait_for_sample(&fixture, 3_800)["pool"], pool(3, 3, 0, 0));
+    assert_eq!(sample_memory(&fixture, memory)["pool"], pool(3, 3, 0, 0));
+    assert!(fixture.events_named("withhold").is_empty());
 }
 
 /// Above the high watermark the withheld slots come back. Between the
@@ -764,25 +785,34 @@ fn low_commit_withholds_slots_too() {
 
 /// `status` shows the memory the governor saw last and its watermarks: by
 /// default, slots are withheld below the larger of 10 % of RAM and 6 GB, and
-/// returned above that plus 4 GB.
+/// returned above that plus 4 GB; on a small machine 6 GB is at most a
+/// quarter of RAM, and 4 GB at most an eighth (a 7 GB CI runner with 3.8 GB
+/// available counted as always short).
 #[test]
 fn status_shows_memory_and_the_watermarks() {
-    for (total_mb, low_mb) in [(100_000, 10_000), (40_000, 6144)] {
+    for (total_mb, low_mb, band_mb) in [
+        (100_000, 10_000, 4096),
+        (40_000, 6144, 4096),
+        (16_000, 4000, 2000),
+        (7_168, 1792, 896),
+    ] {
+        // Plenty available, so that no slot is withheld meanwhile.
+        let (available_mb, commit_mb) = (total_mb * 3 / 4, total_mb / 2);
         let fixture = Fixture::new("basic");
         fixture.inject_memory(Memory {
             total_mb,
-            available_mb: 30_000,
-            commit_available_mb: Some(20_000),
+            available_mb,
+            commit_available_mb: Some(commit_mb),
         });
         fixture.start_daemon();
         assert_eq!(
             fixture.status()["memory"],
             json!({
                 "total": total_mb * MB,
-                "available": 30_000 * MB,
-                "commit_available": 20_000 * MB,
+                "available": available_mb * MB,
+                "commit_available": commit_mb * MB,
                 "low_watermark": low_mb * MB,
-                "high_watermark": (low_mb + 4096) * MB,
+                "high_watermark": (low_mb + band_mb) * MB,
             }),
             "{total_mb} MB of RAM"
         );

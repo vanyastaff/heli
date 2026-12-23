@@ -62,10 +62,13 @@ const QUIET: u64 = 2000;
 /// A megabyte, as the configuration counts.
 const MB: u64 = 1 << 20;
 
-/// The low watermark is never below this by default: 6 GB.
+/// The low watermark is never below this by default: 6 GB, or a quarter
+/// of RAM on a machine with less than 24 GB, where 6 GB would be most of it
+/// and memory would always count as short.
 const LOW_FLOOR: u64 = 6 << 30;
 
-/// The high watermark is the low one plus this by default: 4 GB.
+/// The high watermark is the low one plus this by default: 4 GB, or an
+/// eighth of RAM on a machine with less than 32 GB.
 const BAND: u64 = 4 << 30;
 
 pub struct Governor {
@@ -516,10 +519,14 @@ impl Watermarks {
     fn new(config: &MemoryConfig, total: u64) -> Result<Self, String> {
         let low = config
             .low_watermark_mb
-            .map_or((total / 10).max(LOW_FLOOR), |mb| mb.saturating_mul(MB));
+            .map_or((total / 10).max(LOW_FLOOR.min(total / 4)), |mb| {
+                mb.saturating_mul(MB)
+            });
         let high = config
             .high_watermark_mb
-            .map_or(low.saturating_add(BAND), |mb| mb.saturating_mul(MB));
+            .map_or(low.saturating_add(BAND.min(total / 8)), |mb| {
+                mb.saturating_mul(MB)
+            });
         if high <= low {
             return Err(format!(
                 "invalid configuration: [memory] high_watermark_mb ({} MB) must be above \
