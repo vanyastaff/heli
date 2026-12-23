@@ -83,9 +83,9 @@ const STAGING: &str = ".staging";
 /// What the name of a broken entry moved into [`STAGING`] starts with.
 const DISCARDED: &str = "stale-";
 
-/// The placeholder for the workspace's directory in what an entry of one
-/// of its own crates records.
-const WORKSPACE: &str = "\u{1}heli-workspace\u{1}";
+/// What the placeholders for the workspace's directory, in what an entry of
+/// one of its own crates records, have in common.
+const WORKSPACE: &str = "\u{1}heli-workspace";
 
 /// What a run that shares its workspace's own crates tells the compiler's
 /// wrapper.
@@ -152,8 +152,33 @@ impl Members {
     }
 }
 
-/// The placeholder for the build directory in what an entry records.
-const BUILD: &str = "\u{1}heli-build\u{1}";
+/// What the placeholders for the build directory, in what an entry records,
+/// have in common.
+const BUILD: &str = "\u{1}heli-build";
+
+/// The spellings of a path in what a compiler writes, each with the suffix
+/// of its placeholder: as it is; with each `\` doubled, in a JSON message
+/// and the variables in dep-info; and with each space escaped, in a
+/// dep-info rule. No placeholder holds another.
+const SPELLINGS: [&str; 3] = ["\u{1}", "-escaped\u{1}", "-make\u{1}"];
+
+/// `path` in each of the [`SPELLINGS`], in their order.
+fn spellings(path: &str) -> [String; 3] {
+    [
+        path.to_owned(),
+        json_escaped(path),
+        path.replace(' ', "\\ "),
+    ]
+}
+
+/// `text` with every spelling of the path `from` replaced by that spelling
+/// of `to`.
+fn rebased(text: &str, from: &str, to: &str) -> String {
+    spellings(from)
+        .iter()
+        .zip(spellings(to))
+        .fold(text.to_owned(), |text, (from, to)| text.replace(from, &to))
+}
 
 /// The version of an entry's layout and key. 2: an entry of a crate whose
 /// name starts with `lib` has its dep-info (version 1 lost it, and cargo
@@ -785,24 +810,41 @@ impl Compilation {
         Some(hasher.finalize().to_hex().to_string())
     }
 
+    /// The paths that differ from one build directory to the next, each
+    /// with what its placeholders have in common: the build directory and,
+    /// for a workspace's own crate, the workspace's.
+    fn moving(&self) -> impl Iterator<Item = (&str, &'static str)> {
+        let workspace = self.local.as_ref().and_then(|local| local.root.to_str());
+        [(self.build.to_str(), BUILD), (workspace, WORKSPACE)]
+            .into_iter()
+            .filter_map(|(path, name)| Some((path?, name)))
+    }
+
     /// `text` with the build directory replaced by its placeholder, and
-    /// for a workspace's own crate the workspace's directory by its.
+    /// for a workspace's own crate the workspace's directory by its, in
+    /// every spelling.
     fn placeheld(&self, text: &str) -> String {
-        let text = text.replace(self.build.to_str().unwrap_or("\u{0}"), BUILD);
-        match self.local.as_ref().and_then(|local| local.root.to_str()) {
-            Some(root) => text.replace(root, WORKSPACE),
-            None => text,
-        }
+        self.moving().fold(text.to_owned(), |text, (path, name)| {
+            spellings(path)
+                .iter()
+                .zip(SPELLINGS)
+                .fold(text, |text, (path, suffix)| {
+                    text.replace(path, &format!("{name}{suffix}"))
+                })
+        })
     }
 
     /// `text` with the placeholders replaced by the build directory and
     /// the workspace's.
     fn placed(&self, text: &str) -> String {
-        let text = text.replace(BUILD, &self.build.to_string_lossy());
-        match &self.local {
-            Some(local) => text.replace(WORKSPACE, &local.root.to_string_lossy()),
-            None => text,
-        }
+        self.moving().fold(text.to_owned(), |text, (path, name)| {
+            spellings(path)
+                .iter()
+                .zip(SPELLINGS)
+                .fold(text, |text, (path, suffix)| {
+                    text.replace(&format!("{name}{suffix}"), path)
+                })
+        })
     }
 
     /// Links what `entry` holds into the output directory, when it holds
@@ -952,11 +994,8 @@ impl Compilation {
             let mut out = std::io::stderr();
             for line in BufReader::new(stderr).lines() {
                 let Ok(line) = line else { break };
-                // Messages name files where cargo looks for them; JSON
-                // escapes a path's backslashes.
-                let line = line
-                    .replace(&files_text, &out_text)
-                    .replace(&json_escaped(&files_text), &json_escaped(&out_text));
+                // Messages name files where cargo looks for them.
+                let line = rebased(&line, &files_text, &out_text);
                 if let Some(name) = artifact(&line)
                     && Path::new(&name).extension() != Some(OsStr::new("d"))
                 {
@@ -1026,9 +1065,10 @@ impl Compilation {
             let from = files.join(&name);
             let to = self.out_dir.join(&name);
             if Path::new(&name).extension() == Some(OsStr::new("d")) {
-                let text = fs::read_to_string(&from)?.replace(
-                    files.to_string_lossy().as_ref(),
-                    self.out_dir.to_string_lossy().as_ref(),
+                let text = rebased(
+                    &fs::read_to_string(&from)?,
+                    &files.to_string_lossy(),
+                    &self.out_dir.to_string_lossy(),
                 );
                 write_atomic(&to, text.as_bytes())?;
                 fs::remove_file(&from)?;
@@ -2013,6 +2053,49 @@ mod tests {
         // A library linked dynamically is not part of what is written.
         let dynamic = args(&["-l", "dylib=absent"]);
         assert!(compilation.key(Path::new("rustc"), &dynamic).is_some());
+    }
+
+    /// rustc's JSON messages double a path's `\`, and its dep-info writes a
+    /// space in one as `\ `: what an entry records names no build directory
+    /// or workspace in either spelling, and a hit names its own.
+    #[test]
+    fn escaped_paths_are_placeheld_too() {
+        let root = |name: &str| {
+            PathBuf::from(if cfg!(windows) {
+                format!(r"D:\a store\{name}")
+            } else {
+                format!("/a store/{name}")
+            })
+        };
+        let compilation = |name: &str| Compilation {
+            crate_name: "pkg".to_owned(),
+            extra: String::new(),
+            check: false,
+            script: false,
+            out_dir: root(name).join("out"),
+            build: root(name).join("build"),
+            crates: root(name).join(".crates"),
+            sources: root(name).join("pkg"),
+            local: Some(Members {
+                root: root(name).join("tree").into_os_string(),
+                tree: String::new(),
+            }),
+        };
+        let printed = |name: &str| {
+            [root(name).join("build"), root(name).join("tree")]
+                .map(|path| {
+                    let path = path.join("x.rs").display().to_string();
+                    format!(
+                        "{path}\n{{\"file\":{}}}\n{}:\n",
+                        serde_json::to_string(&path).unwrap(),
+                        path.replace(' ', "\\ "),
+                    )
+                })
+                .concat()
+        };
+        let held = compilation("first").placeheld(&printed("first"));
+        assert!(!held.contains("first"), "{held}");
+        assert_eq!(compilation("second").placed(&held), printed("second"));
     }
 
     /// cargo 1.100 names a build script's files for the crate alone

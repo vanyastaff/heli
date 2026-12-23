@@ -812,6 +812,12 @@ entry has the output files, `meta.json` (the files, the dep-info, rustc's JSON m
 and the environment variables and files the compilation read, from the
 dep-info's `env-dep` lines) and `used`, touched on each use.
 
+What an entry records names no build directory: the dep-info and the
+messages hold a placeholder for it, one for each spelling a compiler writes
+(as it is, with each `\` doubled as JSON has it, and with each space
+escaped as a dep-info rule has it), and a hit puts its own directory back
+in that spelling.
+
 - **Hit**: for each of the key's entries, newest first, the wrapper checks
   the recorded variables and files, hardlinks
   the files into `--out-dir`, writes the dep-info with the build directory
