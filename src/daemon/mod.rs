@@ -240,6 +240,10 @@ pub fn main() -> ! {
             daemon.orphaned(owner)
         });
     }
+    // A test makes the daemon as slow to listen as one on a loaded host.
+    if let Some(delay) = config.seam().start_delay_ms {
+        std::thread::sleep(Duration::from_millis(delay));
+    }
     // Listening last: a client that finds the endpoint finds the daemon
     // ready to accept it.
     let mut listener = bind(&locations, &daemon.log, &daemon.retiring_dir);
