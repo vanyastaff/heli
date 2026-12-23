@@ -954,9 +954,8 @@ impl Compilation {
         }
         // One compilation of a key at a time: a second waits, then hits.
         let lock = lock_key(&self.crates, &key);
-        let missed = match self.any_hit(&index, args) {
-            Ok(code) if lock.is_ok() => return code,
-            Ok(_) => "no lock for its key".to_owned(),
+        let missed = match self.locked_hit(&lock, &index, args) {
+            Ok(code) => return code,
             Err(why) => why,
         };
         self.note("miss", &missed);
@@ -977,6 +976,20 @@ impl Compilation {
             }
         }
         Err(why.unwrap_or_else(|| "no entry".to_owned()))
+    }
+
+    /// [`Self::any_hit`] under the key's `lock`, and only with it: a hit
+    /// places its files and says its messages as it goes.
+    fn locked_hit(
+        &self,
+        lock: &std::io::Result<File>,
+        index: &Path,
+        args: &[OsString],
+    ) -> Result<i32, String> {
+        match lock {
+            Ok(_) => self.any_hit(index, args),
+            Err(error) => Err(format!("no lock for its key: {error}")),
+        }
     }
 
     /// [`note`]s what was done with this crate, and why.
@@ -2700,6 +2713,76 @@ mod tests {
         assert_eq!(links(&cached), Some(1), "shared entry stays intact");
         assert_eq!(fs::read(&cached).unwrap(), b"original-bytes");
         assert!(other.exists(), "unrelated crate output stays");
+    }
+
+    /// Without its key's lock nothing is replayed: a hit that is then
+    /// compiled over hands cargo every message twice.
+    #[test]
+    fn nothing_is_replayed_without_the_keys_lock() {
+        let dir = crate::test_tmp::tempdir();
+        let out_dir = dir.path().join("out");
+        let crates = dir.path().join(".crates");
+        let entry = crates.join("ab").join("cd");
+        fs::create_dir_all(entry.join("files")).unwrap();
+        fs::create_dir_all(&out_dir).unwrap();
+        fs::write(entry.join("files").join("libpkg.rlib"), b"rlib").unwrap();
+        let meta = Meta {
+            schema: SCHEMA,
+            crate_name: "pkg".to_owned(),
+            files: vec!["libpkg.rlib".to_owned()],
+            sizes: vec![4],
+            dep_info: None,
+            messages: Vec::new(),
+            env: Vec::new(),
+            read: Vec::new(),
+        };
+        fs::write(entry.join("meta.json"), serde_json::to_vec(&meta).unwrap()).unwrap();
+        let index = crates.join(VARIANTS).join("key");
+        fs::create_dir_all(index.parent().unwrap()).unwrap();
+        fs::write(&index, "abcd\n").unwrap();
+        let compilation = Compilation {
+            crate_name: "pkg".to_owned(),
+            extra: String::new(),
+            check: false,
+            script: false,
+            out_dir: out_dir.clone(),
+            build: dir.path().join("c2").join("bc1f29c69ee791"),
+            crates: crates.clone(),
+            sources: dir.path().join("pkg"),
+            local: None,
+        };
+        // A file where the locks' directory belongs: no lock can be taken.
+        fs::write(crates.join(".locks"), b"").unwrap();
+        let lock = lock_key(&crates, "key");
+        assert!(lock.is_err());
+
+        let why = compilation
+            .locked_hit(&lock, &index, &[])
+            .expect_err("replayed without the lock");
+
+        assert!(why.starts_with("no lock for its key: "), "{why}");
+        assert!(!out_dir.join("libpkg.rlib").exists(), "outputs were placed");
+        assert!(!entry.join("used").exists(), "the entry was used");
+    }
+
+    /// A build script's program that is copied, not linked, must still run.
+    #[cfg(unix)]
+    #[test]
+    fn a_copy_of_a_program_can_still_be_run() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = crate::test_tmp::tempdir();
+        let program = dir.path().join("program");
+        fs::write(&program, b"#!/bin/sh\n").unwrap();
+        fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
+        for (name, time) in [
+            ("copy", None),
+            ("dated", Some(std::time::SystemTime::UNIX_EPOCH)),
+        ] {
+            let copy = dir.path().join(name);
+            copy_atomic(&program, &copy, time).unwrap();
+            let mode = fs::metadata(&copy).unwrap().permissions().mode();
+            assert_eq!(mode & 0o111, 0o111, "{name}: {mode:o}");
+        }
     }
 
     #[test]
