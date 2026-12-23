@@ -76,6 +76,13 @@ pub const ROOT_VAR: &str = "HELI_SHARED_ROOT";
 /// whose files are the same (`daemon::key::Snapshot`). The daemon sets it.
 pub const TREE_VAR: &str = "HELI_SHARED_TREE";
 
+/// The file, in [`DIR`], with a line for what the wrapper did with each
+/// compilation it shares: `<unix seconds> <what> <crate> [why]`.
+const LOG: &str = "log";
+
+/// The size at which [`LOG`] is set aside as `log.1`, and begun again.
+const LOG_LIMIT: u64 = 4 << 20;
+
 /// The directory, in [`DIR`], where an entry is made before it is
 /// published.
 const STAGING: &str = ".staging";
@@ -536,13 +543,81 @@ fn acquire_link_slot(
 fn plain(rustc: &Path, args: &[OsString]) -> i32 {
     unlink_shared_outputs(args);
     let _slot = link_slot(args);
-    match Command::new(rustc).args(args).status() {
+    match passed_through(rustc, args) {
         Ok(status) => code(status),
         Err(error) => {
             eprintln!("cargo-heli: cannot run {}: {error}", rustc.display());
             1
         }
     }
+}
+
+/// Runs the compiler with its output where cargo reads it. Where it is
+/// compiled against other crates, what it says on stderr goes through here,
+/// to tell a damaged one of them (`report_damage`).
+fn passed_through(rustc: &Path, args: &[OsString]) -> std::io::Result<ExitStatus> {
+    let mut command = Command::new(rustc);
+    command.args(args);
+    if externs(args).is_empty() {
+        return command.status();
+    }
+    let mut child = command.stderr(Stdio::piped()).spawn()?;
+    let mut damaged = false;
+    if let Some(stderr) = child.stderr.take() {
+        let mut reader = BufReader::new(stderr);
+        let mut out = std::io::stderr();
+        let mut line = Vec::new();
+        while reader
+            .read_until(b'\n', &mut line)
+            .is_ok_and(|read| read > 0)
+        {
+            damaged |= names_damage(&line);
+            let _ = out.write_all(&line);
+            line.clear();
+        }
+    }
+    let status = child.wait()?;
+    if damaged && !status.success() {
+        report_damage(args);
+    }
+    Ok(status)
+}
+
+/// Whether the compiler's line says a crate file it was given is damaged:
+/// E0786 (invalid metadata files), or a stub where metadata was expected
+/// (#147).
+fn names_damage(line: &[u8]) -> bool {
+    holds(line, b"E0786") || holds(line, b"only metadata stub")
+}
+
+/// What is known of each crate file the compilation `args` was given, for
+/// the report of a damaged one (#147): the next build may write them anew.
+fn damage_report(args: &[OsString]) -> String {
+    let wrapper = if std::env::var_os(VAR).is_some_and(|value| value == "1") {
+        "shared_crates is on"
+    } else {
+        "shared_crates is off"
+    };
+    let mut report = format!(
+        "cargo-heli: rustc found a damaged crate file (heli is its wrapper, {wrapper}). \
+         Please report this with these lines in vanyastaff/heli:\n"
+    );
+    for path in externs(args) {
+        let size = fs::metadata(&path).map_or_else(
+            |error| error.to_string(),
+            |meta| format!("{} bytes", meta.len()),
+        );
+        let links = links(&path).map_or_else(|| "?".to_owned(), |links| links.to_string());
+        report.push_str(&format!(
+            "cargo-heli:   {}: {size}, {links} link(s)\n",
+            path.display()
+        ));
+    }
+    report
+}
+
+fn report_damage(args: &[OsString]) {
+    let _ = std::io::stderr().write_all(damage_report(args).as_bytes());
 }
 
 /// Removes any output of the crate named in `args` in `--out-dir` that has
@@ -717,10 +792,11 @@ impl Compilation {
     /// Compiles, or links what an entry holds; the compiler's exit code.
     fn run(&self, rustc: &Path, args: &[OsString]) -> i32 {
         let Some(key) = self.key(rustc, args) else {
+            self.note("unshared", "its key cannot be told");
             return plain(rustc, args);
         };
         let index = self.crates.join(VARIANTS).join(&key);
-        if let Some(code) = self.any_hit(&index, args) {
+        if let Ok(code) = self.any_hit(&index, args) {
             return code;
         }
         // One compilation of a key at a time: a second waits, then hits.
@@ -733,21 +809,59 @@ impl Compilation {
                     .open(self.crates.join(".locks").join(&key))
             })
             .and_then(|file| file.lock().map(|()| file));
-        if lock.is_ok()
-            && let Some(code) = self.any_hit(&index, args)
-        {
-            return code;
-        }
+        let missed = match self.any_hit(&index, args) {
+            Ok(code) if lock.is_ok() => return code,
+            Ok(_) => "no lock for its key".to_owned(),
+            Err(why) => why,
+        };
+        self.note("miss", &missed);
         self.miss(rustc, args, &key)
     }
 
     /// Links what one of the entries `index` lists holds, the newest that
-    /// holds this compilation still.
-    fn any_hit(&self, index: &Path, args: &[OsString]) -> Option<i32> {
-        variants(&self.crates, index)
-            .iter()
-            .rev()
-            .find_map(|entry| self.hit(entry, args))
+    /// holds this compilation still; else why the newest of them does not.
+    fn any_hit(&self, index: &Path, args: &[OsString]) -> Result<i32, String> {
+        let mut why = None;
+        for entry in variants(&self.crates, index).iter().rev() {
+            match self.hit(entry, args) {
+                Ok(code) => {
+                    self.note("hit", "");
+                    return Ok(code);
+                }
+                Err(reason) => why = why.or(Some(reason)),
+            }
+        }
+        Err(why.unwrap_or_else(|| "no entry".to_owned()))
+    }
+
+    /// Adds a line to the store's [`LOG`]: what was done with this crate,
+    /// and why. A line that cannot be written is lost.
+    fn note(&self, what: &str, why: &str) {
+        let log = self.crates.join(LOG);
+        if fs::metadata(&log).is_ok_and(|meta| meta.len() >= LOG_LIMIT) {
+            let _ = fs::rename(&log, log.with_extension("1"));
+        }
+        let now = crate::clock::unix_seconds(std::time::SystemTime::now());
+        let why = why.replace(['\n', '\r'], " ");
+        let line = format!("{now} {what} {} {why}\n", self.crate_name);
+        // One write of a line, appended: lines of concurrent compilers do
+        // not mix.
+        let _ = fs::create_dir_all(&self.crates).and_then(|()| {
+            File::options()
+                .create(true)
+                .append(true)
+                .open(&log)?
+                .write_all(line.as_bytes())
+        });
+    }
+
+    /// Puts `from` at `to`, noting where it could only be copied.
+    fn place(&self, from: &Path, to: &Path) -> std::io::Result<()> {
+        remove(to);
+        if !link(from, to)? {
+            self.note("copy", &format!("{} cannot be hard-linked", to.display()));
+        }
+        Ok(())
     }
 
     /// The key of the compilation `args` with `rustc`, when it can be told.
@@ -860,16 +974,21 @@ impl Compilation {
     /// the script, gets the entry's time; a dependency (`--extern`) newer
     /// than the entry (built here after the entry was) makes the files
     /// copies of their own, dated now.
-    fn hit(&self, entry: &Path, args: &[OsString]) -> Option<i32> {
-        let meta: Meta = serde_json::from_slice(&fs::read(entry.join("meta.json")).ok()?).ok()?;
-        if meta.schema != SCHEMA || !self.still(&meta) {
-            return None;
+    fn hit(&self, entry: &Path, args: &[OsString]) -> Result<i32, String> {
+        let meta: Meta = fs::read(entry.join("meta.json"))
+            .ok()
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .filter(|meta: &Meta| meta.schema == SCHEMA)
+            .ok_or("an entry has no record")?;
+        if let Some(changed) = self.changed(&meta) {
+            return Err(changed);
         }
         let files = entry.join("files");
         if !intact(&files, &meta) {
-            return None;
+            return Err("an entry's files are not whole".to_owned());
         }
-        let built = entry_time(&files, &meta.files)?;
+        let built = entry_time(&files, &meta.files).ok_or("an entry has no files")?;
+        let failed = |error: std::io::Error| format!("cannot take an entry's files: {error}");
         let newer = externs(args)
             .iter()
             .filter_map(|path| modified(path))
@@ -883,7 +1002,7 @@ impl Compilation {
                 .write(true)
                 .open(&output)
                 .and_then(|file| file.set_modified(built))
-                .ok()?;
+                .map_err(failed)?;
         }
         for name in &meta.files {
             let to = self.out_dir.join(name);
@@ -893,15 +1012,14 @@ impl Compilation {
                 } else {
                     built
                 };
-                copy_atomic(&files.join(name), &to, Some(time)).ok()?;
+                copy_atomic(&files.join(name), &to, Some(time)).map_err(failed)?;
             } else {
-                remove(&to);
-                link(&files.join(name), &to).ok()?;
+                self.place(&files.join(name), &to).map_err(failed)?;
             }
         }
         if let Some((name, text)) = &meta.dep_info {
             let to = self.out_dir.join(name);
-            write_atomic(&to, self.placed(text).as_bytes()).ok()?;
+            write_atomic(&to, self.placed(text).as_bytes()).map_err(failed)?;
         }
         let mut stderr = std::io::stderr().lock();
         for line in &meta.messages {
@@ -910,7 +1028,7 @@ impl Compilation {
         // Its last use, for eviction.
         let _ = File::create(entry.join("used"));
         self.stand_in();
-        Some(0)
+        Ok(0)
     }
 
     /// Where the runs of build scripts are shared, leaves a build script's
@@ -947,12 +1065,18 @@ impl Compilation {
         }
     }
 
-    /// Whether the variables and files `meta` recorded are as they were.
-    fn still(&self, meta: &Meta) -> bool {
-        meta.env.iter().all(|(name, value)| {
-            std::env::var(name).ok() == value.as_deref().map(|value| self.placed(value))
-        }) && meta.read.iter().all(|(path, digest)| {
-            digest_of(Path::new(&self.placed(path))).as_deref() == Some(digest.as_str())
+    /// The first variable or file `meta` recorded that is not as it was.
+    fn changed(&self, meta: &Meta) -> Option<String> {
+        let variable = meta.env.iter().find(|(name, value)| {
+            std::env::var(name).ok() != value.as_deref().map(|value| self.placed(value))
+        });
+        if let Some((name, _)) = variable {
+            return Some(format!("the variable {name} differs"));
+        }
+        meta.read.iter().find_map(|(path, digest)| {
+            let path = self.placed(path);
+            (digest_of(Path::new(&path)).as_deref() != Some(digest.as_str()))
+                .then(|| format!("the file {path} differs"))
         })
     }
 
@@ -1002,6 +1126,7 @@ impl Compilation {
         let out_text = self.out_dir.to_string_lossy().into_owned();
         let mut messages = Vec::new();
         let mut linked: Vec<OsString> = Vec::new();
+        let mut damaged = false;
         if let Some(stderr) = child.stderr.take() {
             let mut out = std::io::stderr();
             for line in BufReader::new(stderr).lines() {
@@ -1019,13 +1144,13 @@ impl Compilation {
                     let placed = if self.check {
                         copy_atomic(&from, &to, None)
                     } else {
-                        remove(&to);
-                        link(&from, &to)
+                        self.place(&from, &to)
                     };
                     if placed.is_ok() {
                         linked.push(name);
                     }
                 }
+                damaged |= names_damage(line.as_bytes());
                 let _ = writeln!(out, "{line}");
                 messages.push(self.placeheld(&line));
             }
@@ -1035,11 +1160,15 @@ impl Compilation {
         };
         drop(slot);
         if !status.success() {
+            if damaged {
+                report_damage(args);
+            }
             return code(status);
         }
         let code = match self.publish(staging, &files, &linked, messages, key) {
             Ok(()) => 0,
             Err(error) => {
+                self.note("unpublished", &error.to_string());
                 eprintln!(
                     "cargo-heli: cannot keep {} shared: {error}",
                     self.crate_name
@@ -1091,8 +1220,7 @@ impl Compilation {
                 if self.check {
                     copy_atomic(&from, &to, None)?;
                 } else {
-                    remove(&to);
-                    link(&from, &to)?;
+                    self.place(&from, &to)?;
                 }
             }
             sizes.push(fs::metadata(&from)?.len());
@@ -1115,6 +1243,10 @@ impl Compilation {
                 })
                 || self.compiled_in(files, &names)?);
         if own {
+            self.note(
+                "unshared",
+                "it holds its worktree's path, or what it read is gone",
+            );
             return fs::remove_dir_all(staging);
         }
         let meta = Meta {
@@ -1706,12 +1838,15 @@ fn remove(path: &Path) {
     let _ = fs::remove_file(path);
 }
 
-/// Links `to` to the file `from` (a hard link: one copy on the volume).
-/// A hardlink, or an atomic copy where the volume has none (or the entry is
+/// Links `to` to the file `from` (a hard link: one copy on the volume), or
+/// copies it atomically where the volume has no hard links (or the entry is
 /// on another one): sharing saves the space only with links, and works
-/// without.
-fn link(from: &Path, to: &Path) -> std::io::Result<()> {
-    fs::hard_link(from, to).or_else(|_| copy_atomic(from, to, None))
+/// without. Whether it linked.
+fn link(from: &Path, to: &Path) -> std::io::Result<bool> {
+    if fs::hard_link(from, to).is_ok() {
+        return Ok(true);
+    }
+    copy_atomic(from, to, None).map(|()| false)
 }
 
 /// Copies `from` into `to` via a sibling temporary file and rename so a
@@ -2465,6 +2600,24 @@ mod tests {
         assert!(!second.is_finished(), "one slot was held twice");
         drop(held);
         second.join().unwrap().unwrap();
+    }
+
+    #[test]
+    fn a_damaged_crate_file_is_reported_with_its_size_and_links() {
+        assert!(names_damage(br#"{"code":{"code":"E0786"}}"#));
+        assert!(names_damage(
+            b"error: only metadata stub found for `rlib` dependency"
+        ));
+        assert!(!names_damage(b"error[E0308]: mismatched types"));
+        let dir = crate::test_tmp::tempdir();
+        let rlib = dir.path().join("libfoo.rlib");
+        fs::write(&rlib, "stub").unwrap();
+        let extern_foo = format!("foo={}", rlib.display());
+        let report = damage_report(&args(&["--extern", &extern_foo]));
+        assert!(
+            report.contains("libfoo.rlib: 4 bytes, 1 link(s)"),
+            "{report}"
+        );
     }
 
     #[test]

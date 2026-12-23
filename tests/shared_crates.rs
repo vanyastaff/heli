@@ -275,6 +275,19 @@ fn a_dependency_is_compiled_once_and_linked_into_every_build_directory() {
         assert_eq!(first.ino(), second.ino(), "one file, linked twice");
         assert_eq!(first.nlink(), 3, "the entry's and two build directories'");
     }
+    // What the wrapper did with each is on record.
+    let log = std::fs::read_to_string(store.join(".crates").join("log")).expect("the log");
+    let logged = |what: &str| {
+        log.lines()
+            .filter(|line| {
+                line.split_whitespace()
+                    .skip(1)
+                    .take(2)
+                    .eq([what, "heli_shared_dep"])
+            })
+            .count()
+    };
+    assert_eq!((logged("miss"), logged("hit")), (1, 1), "{log}");
     // The consumers' crates are their own.
     assert_eq!(built(&store, "libconsumer-").len(), 2);
 

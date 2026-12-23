@@ -841,6 +841,19 @@ in that spelling.
   announces it, so pipelined dependents start on the `.rmeta` as they
   would. Then the staging directory becomes the entry.
 
+`<store>/.crates/log` has a line for what the wrapper did with each
+compilation it shares: `hit`; `miss`, with why the newest entry of its key
+did not serve; `copy`, where a file could not be hard-linked (another
+volume, NTFS's limit of 1023 links); `unshared` and `unpublished`, with
+why. It is set aside as `log.1` at 4 MiB. `status` does not summarise it
+yet.
+
+When rustc, run through the wrapper, fails on a damaged crate file (E0786,
+or "only metadata stub"), the wrapper adds each `--extern` file's size and
+link count to its stderr, to tell what was wrong with it before the next
+build writes it anew (#147). Without the wrapper (`shared_crates` and
+`link_slots` both unset) heli does not see the compiler.
+
 Anything the wrapper cannot do (no hardlinks across volumes, an entry gone
 mid-use) falls back to copying or to rustc itself: sharing can make a
 build faster and never fail it.
