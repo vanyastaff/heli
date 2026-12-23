@@ -1,5 +1,62 @@
 # Changelog
 
+## Unreleased
+
+Fixes from a review of 0.0.7–0.0.11. After upgrading, run
+`cargo heli restart`. Shared-crate and shared-script entries written by
+0.0.11 are no longer used (their schema changed); they age out.
+
+### Fixed
+
+- **Shared crates could link another build's artifact.** A published
+  entry was replaced in place while a lockless hit read it. Entries are
+  now immutable variants of their key, and a hit is replayed only under
+  the key's lock.
+- **Shared keys missed inputs.** Build scripts are now keyed on what
+  `DEP_*` directories and files hold; workspace build scripts record the
+  files they watch; shared crates are keyed on their static native
+  libraries and every spelling (JSON, make) of the build and workspace
+  paths; workspace entries are published only from committed, unchanged
+  sources, and a crate that compiles its worktree's path in is not shared.
+- **Execute bit lost on Linux reflinks.** The hand-written reflink is gone:
+  `std::fs::copy` already clones where it can and keeps permissions.
+- **`.crates` leaks.** Staging directories of killed compilations,
+  `.stale-*` entries and old locks are swept hourly and counted.
+- **Incremental session trimming deleted the session rustc reuses** and
+  kept a crashed `-working` one. The rung is removed; rustc collects its
+  own sessions.
+- **Disk accounting overcounted** hard-linked incremental sessions and
+  `.crate` archives shared between Cargo homes, overstating use and freed
+  bytes. Harvest now shares only archives a home has unpacked.
+- **The free floor had no hysteresis**, so placement flapped between
+  stores; eviction now frees a margin past it.
+- **Host-pool top-up (#148).** It never took effect through `cargo heli`
+  (cargo rewrites `CARGO_MAKEFLAGS` for subcommands), and any running
+  `exec` blocked it. Known holders are now excluded by the pool they name;
+  `status` says why a top-up is blocked; `external_slots` no longer counts
+  heli's own or a retiring daemon's slots.
+- **Exec command slots.** An exec cancelled while waiting for its slot is
+  never started; command slots are accounted apart from test slots; each
+  concurrent nested exec past the first takes a slot; `HELI_COMMAND_SLOT=0`
+  declines the slot; `status` shows the `waiting` phase.
+- **A run with no client was cancelled on a momentary empty run pool.** It
+  is now cancelled only after the pool has been saturated for a spell, and
+  demotion no longer overwrites the priority an attaching client restored.
+- **Retire by handover.** The new daemon now honours the retiring daemon's
+  worktree locks, keeps its in-flight run records from retention, and
+  `cancel`, `stop` and `stop --now` reach its runs.
+- **`TRY n TMT`** and the other short statuses of nextest's retried tries
+  are parsed, so timed-out retried tests are rerun.
+- `rustc -vV` is not cached under a rustup proxy; `link_slots` takes its
+  slot around the compiler only and says when it cannot work.
+
+### Added
+
+- `.crates/log`: one line per shared-crate and shared-script decision (hit,
+  miss, refusal and its reason).
+- CI runs the build-store tests on the minimum supported cargo (1.99,
+  the old build-directory layout), and releases wait for CI.
+
 ## 0.0.11
 
 After upgrading, run `cargo heli restart` (or `cargo heli self-upgrade`,
