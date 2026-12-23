@@ -798,9 +798,21 @@ for the compiler, the digests of the files in its `OUT_DIR`, and the
 digests of its static native libraries (`-l static=`), from the `-L`
 directories: rustc bundles them into the `.rlib` without naming them in
 the dep-info, and a library found in none of those directories leaves the
-compilation unshared. A library linked only by a `#[link(kind = "static")]`
-attribute, with no `-l`, is not seen. The
-metadata hash cargo puts in each file name is the same in every worktree
+compilation unshared.
+
+Only the compilation whose `-l static=` names a library keys it, so two
+cases are **not covered**, and a library changed in place there can be
+served stale:
+
+- a library linked only by a `#[link(kind = "static")]` attribute, with no
+  `-l`;
+- a static archive the linker takes at the final link, because rustc did not
+  bundle it into an `.rlib` (`static:-bundle`, or a `-l` with no kind where
+  only an archive is found): what links it (a binary, test harness,
+  proc-macro or build script's program) is keyed by the `.rlib`, which is
+  the same whatever the archive holds.
+
+The metadata hash cargo puts in each file name is the same in every worktree
 for the same crate, version, features and profile, so the names match.
 
 The store keeps its entries in `<store>/.crates/<2 hex>/<hex>`, each named
