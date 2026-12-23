@@ -1,7 +1,9 @@
 //! Build script shared by the `slow-*` crates. With `HELI_FIXTURE_LOG` set it
 //! appends `<crate> start <ns>` and `<crate> end <ns>` lines to that file
 //! around a sleep of `HELI_FIXTURE_SLEEP_MS`, so a test can tell how many
-//! build jobs ran at once.
+//! build jobs ran at once. With `HELI_FIXTURE_STAMP_GATE` set too, it then
+//! waits until that file exists (2 minutes at most), for a test that must
+//! see the scripts still running however slow the host is.
 
 use std::io::Write;
 use std::path::Path;
@@ -24,6 +26,7 @@ fn stamp(log: &Path, event: &str) {
 fn main() {
     println!("cargo:rerun-if-env-changed=HELI_FIXTURE_LOG");
     println!("cargo:rerun-if-env-changed=HELI_FIXTURE_SLEEP_MS");
+    println!("cargo:rerun-if-env-changed=HELI_FIXTURE_STAMP_GATE");
     let Some(log) = std::env::var_os("HELI_FIXTURE_LOG") else {
         return;
     };
@@ -34,5 +37,14 @@ fn main() {
         .and_then(|ms| ms.parse().ok())
         .unwrap_or(0);
     std::thread::sleep(Duration::from_millis(sleep));
+    if let Some(gate) = std::env::var_os("HELI_FIXTURE_STAMP_GATE") {
+        let gate = Path::new(&gate);
+        for _ in 0..12_000 {
+            if gate.exists() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
     stamp(log, "end");
 }

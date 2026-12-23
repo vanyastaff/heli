@@ -594,7 +594,12 @@ fn a_restarted_daemon_adopts_the_pool() {
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    log.attach(&mut build, 10_000);
+    // The scripts run until the gate opens, not for a fixed time: killing
+    // the daemon and starting another can outlast any fixed time on a
+    // loaded host.
+    let gate = fixture.path("stamp-gate");
+    log.attach(&mut build, 0);
+    build.env("HELI_FIXTURE_STAMP_GATE", &gate);
     let build = build.spawn().expect("start cargo");
     wait_until("three build scripts at once", || log.running() == 3);
 
@@ -621,6 +626,7 @@ fn a_restarted_daemon_adopts_the_pool() {
     );
 
     // The bare cargo never needed the daemon.
+    std::fs::write(&gate, "").expect("open the gate");
     assert_success(&build.wait_with_output().expect("wait"), "cargo build");
     let rlibs = ["slow_a", "slow_b", "slow_c"].map(|name| {
         fixture
