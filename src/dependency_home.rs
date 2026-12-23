@@ -5,7 +5,7 @@
 //! configuration at home precedence and preserve its relative-path origin.
 //! Generated homes are published once, never rewritten under another run.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, File};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -378,8 +378,21 @@ fn publish_context(
 /// non-empty file for a finished download, so one cut short (a killed cargo,
 /// a full disk) would fail every home seeded with it; unpacking it fails,
 /// and so never leaves the `.cargo-ok` looked for here.
+///
+/// A home whose every archive is in the cache is noted in it
+/// ([`crate::store::home::HARVESTED`]) with the state of its registry
+/// directories, and is not walked again until they change: on a host of
+/// many homes each new one walked them all.
 fn harvest_crate_cache(home_base: &Path, original: &Path) {
     let cache = crate::store::home::crate_cache(home_base, original);
+    let noted = cache.join(crate::store::home::HARVESTED);
+    let before: BTreeMap<String, String> = fs::read(&noted)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or_default();
+    let mut harvested = BTreeMap::new();
+    let mut carried = HashSet::new();
+    let mut walked = Vec::new();
     for other in crate::store::home::find_in(home_base) {
         let Ok(Some(marker)) = read_marker(&other) else {
             continue;
@@ -387,57 +400,154 @@ fn harvest_crate_cache(home_base: &Path, original: &Path) {
         if marker.epoch_path.is_some() || marker.original_home != original {
             continue;
         }
+        let name = other
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned());
+        let stamp = registry_stamp(&other);
+        if let (Some(name), Some(stamp)) = (&name, &stamp)
+            && before.get(name) == Some(stamp)
+        {
+            harvested.insert(name.clone(), stamp.clone());
+            carried.insert(name.clone());
+            continue;
+        }
         if crate::store::home::busy(&other) {
             continue;
         }
-        let registry_cache = other.join("registry").join("cache");
-        let Ok(registries) = fs::read_dir(&registry_cache) else {
+        let relied = harvest_home(&other, &cache);
+        if let (Some(name), Some(stamp), Some(relied)) = (name, stamp, relied) {
+            walked.push((name, stamp, relied));
+        }
+    }
+    // Whole only if what it relied on in the cache is there still: pruning
+    // may have taken it meanwhile, and the home's own copy is to be shared.
+    for (name, stamp, relied) in walked {
+        if relied.iter().all(|archive| archive.is_file()) {
+            harvested.insert(name, stamp);
+        }
+    }
+    // Pruning drops the note: what was carried over from it may be stale.
+    if !before.is_empty() && !noted.exists() {
+        harvested.retain(|name, _| !carried.contains(name));
+    }
+    if harvested != before
+        && (!harvested.is_empty() || noted.exists())
+        && let Ok(json) = serde_json::to_vec(&harvested)
+        && fs::create_dir_all(&cache).is_ok()
+    {
+        let _ = crate::atomic::write(&noted, &json);
+    }
+}
+
+/// Links into `cache` the archives of `home` it has not, each one its home
+/// unpacked; the cached archives the home's others are, when every one of
+/// them is in it, and `None` when one is not (not unpacked, not linked, or
+/// not read).
+fn harvest_home(home: &Path, cache: &Path) -> Option<Vec<PathBuf>> {
+    let mut whole = true;
+    let mut relied = Vec::new();
+    let registries = fs::read_dir(home.join("registry").join("cache")).ok()?;
+    for registry in registries {
+        let Ok(registry) = registry else {
+            whole = false;
             continue;
         };
-        for registry in registries.filter_map(Result::ok) {
-            if !registry.file_type().is_ok_and(|kind| kind.is_dir()) {
+        match registry.file_type() {
+            Ok(kind) if kind.is_dir() => {}
+            Ok(_) => continue,
+            Err(_) => {
+                whole = false;
                 continue;
             }
-            let Ok(files) = fs::read_dir(registry.path()) else {
+        }
+        let Ok(files) = fs::read_dir(registry.path()) else {
+            whole = false;
+            continue;
+        };
+        let dst_dir = cache.join(registry.file_name());
+        let unpacked = home.join("registry").join("src").join(registry.file_name());
+        // Read once: on a host of many homes, most are cached already.
+        let cached: HashSet<_> = fs::read_dir(&dst_dir)
+            .into_iter()
+            .flatten()
+            .filter_map(Result::ok)
+            .map(|entry| entry.file_name())
+            .collect();
+        for file in files {
+            let Ok(file) = file else {
+                whole = false;
                 continue;
             };
-            let dst_dir = cache.join(registry.file_name());
-            let unpacked = other
-                .join("registry")
-                .join("src")
-                .join(registry.file_name());
-            // Read once: on a host of many homes, most are cached already.
-            let cached: HashSet<_> = fs::read_dir(&dst_dir)
-                .into_iter()
-                .flatten()
-                .filter_map(Result::ok)
-                .map(|entry| entry.file_name())
-                .collect();
-            for file in files.filter_map(Result::ok) {
-                if !file.file_type().is_ok_and(|kind| kind.is_file()) {
+            match file.file_type() {
+                Ok(kind) if kind.is_file() => {}
+                Ok(_) => continue,
+                Err(_) => {
+                    whole = false;
                     continue;
                 }
-                let src = file.path();
-                if src.extension().and_then(|ext| ext.to_str()) != Some("crate") {
-                    continue;
-                }
-                if cached.contains(&file.file_name()) {
-                    continue;
-                }
-                let complete = src.file_stem().is_some_and(|package| {
-                    fs::metadata(unpacked.join(package).join(".cargo-ok"))
-                        .is_ok_and(|ok| ok.len() > 0)
-                });
-                if !complete {
-                    continue;
-                }
-                let dst = dst_dir.join(file.file_name());
-                if fs::create_dir_all(&dst_dir).is_ok() {
-                    let _ = fs::hard_link(&src, &dst);
-                }
+            }
+            let src = file.path();
+            if src.extension().and_then(|ext| ext.to_str()) != Some("crate") {
+                continue;
+            }
+            let dst = dst_dir.join(file.file_name());
+            if cached.contains(&file.file_name()) {
+                relied.push(dst);
+                continue;
+            }
+            let complete = src.file_stem().is_some_and(|package| {
+                fs::metadata(unpacked.join(package).join(".cargo-ok")).is_ok_and(|ok| ok.len() > 0)
+            });
+            if !complete
+                || fs::create_dir_all(&dst_dir).is_err()
+                || fs::hard_link(&src, &dst).is_err()
+            {
+                whole = false;
             }
         }
     }
+    whole.then_some(relied)
+}
+
+/// How long a registry directory is left unchanged before its state is
+/// noted: a change in the same tick of the file system's clock would not
+/// show.
+#[cfg(not(test))]
+const SETTLE: std::time::Duration = std::time::Duration::from_secs(2);
+#[cfg(test)]
+const SETTLE: std::time::Duration = std::time::Duration::from_millis(50);
+
+/// The state of `home`'s registry directories (`registry/cache/<registry>`,
+/// where cargo downloads, and `registry/src/<registry>`, where it unpacks),
+/// as their names and times of change; `None` while one of them changed in
+/// the last [`SETTLE`], or cannot be read.
+fn registry_stamp(home: &Path) -> Option<String> {
+    let now = std::time::SystemTime::now();
+    let mut parts = Vec::new();
+    for side in ["cache", "src"] {
+        let Ok(entries) = fs::read_dir(home.join("registry").join(side)) else {
+            continue;
+        };
+        for entry in entries {
+            let entry = entry.ok()?;
+            // Of the directory itself: what Windows lists of it in its
+            // parent is updated late.
+            let changed = fs::metadata(entry.path()).ok()?.modified().ok()?;
+            if now.duration_since(changed).map_or(true, |age| age < SETTLE) {
+                return None;
+            }
+            let nanos = changed
+                .duration_since(std::time::UNIX_EPOCH)
+                .ok()?
+                .as_nanos();
+            parts.push(format!(
+                "{side}/{}={nanos}",
+                entry.file_name().to_string_lossy()
+            ));
+        }
+    }
+    parts.sort();
+    Some(parts.join(";"))
 }
 
 /// Hard-links cached `.crate` archives for `original` into `stage`'s
@@ -1183,6 +1293,57 @@ mod tests {
             fs::read(home.join("credentials")).unwrap(),
             fs::read(original.join("credentials")).unwrap()
         );
+    }
+
+    /// A home harvested whole is not walked again for the next new home
+    /// until its registry changes (#131: 67 homes, some 42k archives, were
+    /// walked for each new worktree).
+    #[test]
+    fn a_harvested_home_is_walked_again_only_once_it_changes() {
+        let temp = crate::test_tmp::tempdir();
+        let state_dir = temp.path().join("state");
+        let homes = state_dir.join(crate::store::home::BASE);
+        let original = temp.path().join("orig-cargo");
+        fs::create_dir_all(&original).unwrap();
+        let worktree = |name: &str| {
+            let path = temp.path().join(name);
+            fs::create_dir_all(&path).unwrap();
+            path
+        };
+        let registry = "index.crates.io-1949cf8c6b5b557f";
+        let home_a = publish_context(&original, &worktree("wt-a"), None, &homes).unwrap();
+        let download = |package: &str| {
+            let cache = home_a.join("registry").join("cache").join(registry);
+            fs::create_dir_all(&cache).unwrap();
+            fs::write(cache.join(format!("{package}.crate")), package).unwrap();
+            let unpacked = home_a
+                .join("registry")
+                .join("src")
+                .join(registry)
+                .join(package);
+            fs::create_dir_all(&unpacked).unwrap();
+            fs::write(unpacked.join(".cargo-ok"), b"{\"v\":1}").unwrap();
+        };
+        download("serde-1.0.210");
+        std::thread::sleep(SETTLE * 2);
+        let cache = crate::store::home::crate_cache(&homes, &original).join(registry);
+        publish_context(&original, &worktree("wt-b"), None, &homes).unwrap();
+        assert!(cache.join("serde-1.0.210.crate").is_file());
+
+        // Taken from the cache: home a, unchanged, is not looked at again.
+        fs::remove_file(cache.join("serde-1.0.210.crate")).unwrap();
+        publish_context(&original, &worktree("wt-c"), None, &homes).unwrap();
+        assert!(
+            !cache.join("serde-1.0.210.crate").exists(),
+            "an unchanged home harvested whole is not walked"
+        );
+
+        // A new download in it changes its registry: it is walked again.
+        std::thread::sleep(SETTLE * 2);
+        download("toml-0.8.0");
+        publish_context(&original, &worktree("wt-d"), None, &homes).unwrap();
+        assert!(cache.join("toml-0.8.0.crate").is_file());
+        assert!(cache.join("serde-1.0.210.crate").is_file());
     }
 
     #[test]

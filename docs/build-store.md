@@ -1339,7 +1339,13 @@ before atomic publication, keeping `registry/src`, `registry/index`, `git/`
 and Cargo's package-cache locks private to each worktree. Only an archive
 its home has unpacked (`registry/src/<registry>/<crate>/.cargo-ok`) is
 harvested, so a download cut short is not passed on; a bad archive cached
-by heli 0.0.11 or earlier is cleared by deleting `.crate-cache`. A shared archive
+by heli 0.0.11 or earlier is cleared by deleting `.crate-cache`. A home
+whose every archive is in the cache is noted in `harvested.json` beside
+them, with the times its `registry/cache/<registry>` and
+`registry/src/<registry>` directories last changed, and is not walked again
+until one changes: a new home no longer lists every archive of every home.
+A directory changed in the last 2 s is not noted yet, and pruning an archive
+drops the note. A shared archive
 (a `.crate` with more than one link) counts in no home's size, since
 retiring a home frees none of it; the archives are therefore outside B.
 Eviction prunes a cached `.crate` file once no home has linked it for

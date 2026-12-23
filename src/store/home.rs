@@ -50,6 +50,11 @@ pub const BASE: &str = "h";
 /// or extracted sources.
 pub const CRATE_CACHE: &str = ".crate-cache";
 
+/// In each original home's directory of [`CRATE_CACHE`], the homes whose
+/// every archive is in it, and the state of their registry directories
+/// then: those are not walked again until it changes.
+pub const HARVESTED: &str = "harvested.json";
+
 /// The lock files cargo holds in its home: `.package-cache-mutate`, shared,
 /// for the whole of a build, and `.package-cache`, exclusively, while it
 /// downloads (`src/cargo/util/cache_lock.rs`).
@@ -142,7 +147,9 @@ pub fn note_linked_archives(state_dir: &Path) {
 /// Removes `.crate` files in `<state>/h/.crate-cache/` that no isolated home
 /// links anymore (`nlink == 1`), none having linked them for `max_age_secs`
 /// ([`note_linked_archives`]; an archive never noted counts from its
-/// download), then removes any empty directories left behind.
+/// download), then removes any empty directories left behind. Where it
+/// removes one, the [`HARVESTED`] note goes too: a home noted may have its
+/// own copy of it, linked to none.
 pub fn prune_crate_cache(state_dir: &Path, max_age_secs: u64) {
     let now = crate::clock::now();
     cached_archives(state_dir, |path| {
@@ -156,6 +163,9 @@ pub fn prune_crate_cache(state_dir: &Path, max_age_secs: u64) {
             .min();
         if unused.unwrap_or(0) >= max_age_secs && fs::remove_file(path).is_ok() {
             let _ = fs::remove_file(&note);
+            if let Some(cache) = path.parent().and_then(Path::parent) {
+                let _ = fs::remove_file(cache.join(HARVESTED));
+            }
         }
     });
 }

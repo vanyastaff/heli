@@ -8,6 +8,11 @@ Fixes from a review of 0.0.7–0.0.11. After upgrading, run
 
 ### Fixed
 
+- **A new worktree's home listed every archive of every home.** Each new
+  isolated Cargo home walked the registry cache of all the others to share
+  their archives: about 42k file names on a host of 67 homes. A home whose
+  archives are all shared already is now walked again only once its
+  registry changes.
 - **Shared crates could link another build's artifact.** A published
   entry was replaced in place while a lockless hit read it. Entries are
   now immutable variants of their key, and a hit is replayed only under
