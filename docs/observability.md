@@ -39,10 +39,12 @@ are whole seconds since 1970 (UTC); `status` never starts a daemon.
   (`interactive`, `normal` or `background`, [host pool](host-pool.md); the text form shows it when
   not `normal`; `background` also for a run demoted for having no client,
   [runs](runs.md) "Detach"), `phase`
-  (running for a run of one phase; building, testing, done; `unknown` for
+  (running for a run of one phase; waiting, an explicit exec waiting for its
+  command slot ([runs](runs.md)), its command not started; building, testing,
+  done; `unknown` for
   a newer daemon's phase the client does not know), `slots` (the
   host pool's slots it uses: lent to its run pool and not free there, plus
-  its test slots), `share` (its share of the capacity, [host pool](host-pool.md), a number that
+  its command and test slots), `share` (its share of the capacity, [host pool](host-pool.md), a number that
   need not be whole), `waiting_since` (`null` unless the run waits),
   `waiting_for`
   (the ids of the runs it waits for at the worktree lock),
@@ -71,10 +73,23 @@ are whole seconds since 1970 (UTC); `status` never starts a daemon.
   fields; and `crates`, one entry per store's shared crates ([shared
   crates](build-store.md#shared-crates)), with `path` and `used`, what no
   build directory links. `null` when no daemon answers;
+- `top_up_blocked`: while slots are missing from the host pool and it is not
+  quiet enough to give them back ([host pool](host-pool.md), "Bounded
+  top-up"): `since` (seconds since 1970), `slots` missing, `holders` (other
+  processes holding the pool; `null` when that cannot be known), `excluded`
+  (those heli knows hold no slot) and `direct_runs`. Slots a running bare
+  cargo holds show here too. Absent while none are missing. The text form
+  adds a line under `pool`;
+- `external_slots`: the host-pool slots in use that no heli daemon took (bare
+  cargos, other jobserver clients, lost slots), shown on the `pool` line as
+  `(2 external)`. Absent when there are none, or when they cannot be told
+  from heli's own (a run draws from the pool directly, or a retiring daemon
+  does not say what it holds);
 - `retiring`: the daemons that handed over to this one and still serve
   their runs ([handover](daemon.md#handover)), each with `pid`, `version`,
-  `since` and `runs` (as in `runs`, as the retiring daemon last wrote
-  them); with no daemon answering, the client reads them itself. The
+  `since`, `runs` (as in `runs`, as the retiring daemon last wrote
+  them) and `held_slots` (the host-pool slots it has taken for them; `null`
+  when it cannot count them); with no daemon answering, the client reads them itself. The
   text form has a line for each, `retiring daemon 4242 (0.0.5), handed
   over 120s ago: 2 runs in flight`, then its runs;
 - `last_gc`: the daemon's last eviction pass that evicted anything ([eviction](build-store.md#eviction)):

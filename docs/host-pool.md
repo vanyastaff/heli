@@ -289,12 +289,15 @@ nextest's `-E`), short `-p` lists, and `--priority background` for sweeps.
     host pool and no process but the daemon holds the host pool open. Runs
     with their own run pool draw only through the broker, whose loans
     `Σ lent` already leaves out of the target, so slots lost to a killed
-    external holder come back even while managed runs are in flight (#148).
-    Any live holder may still return a slot;
-    guessing only cargo and compiler names missed arbitrary jobserver clients
-    and surviving execs. A pool nobody else holds can have no slot that will
-    come back, whatever runs elsewhere on the machine. The price: any idle
-    holder, not just a live cargo, delays recovery until it closes the pool.
+    external holder come back even while managed runs are in flight (#148),
+    explicit execs among them. Any live holder the daemon does not know may
+    still return a slot; guessing only cargo and compiler names missed
+    arbitrary jobserver clients and surviving execs. A pool nobody else holds
+    can have no slot that will come back, whatever runs elsewhere on the
+    machine. The price: any idle holder, not just a live cargo, delays
+    recovery until it closes the pool. While slots are missing and the pool is
+    not quiet, `status` says how many, since when, and how many processes
+    hold it.
   - The top-up counts the free slots first, and only then confirms the
     quiescence once more, before it gives any: a process that takes a slot
     after the count also holds the pool at the confirmation, so the top-up
@@ -304,12 +307,18 @@ nextest's `-E`), short `-p` lists, and `--priority background` for sweeps.
     slots the top-up then replaced (a stress test of killed cargos on a
     macOS runner held 6 slots of 3 at once).
     - Who holds the pool: on Windows, the semaphore's handle count
-      (`NtQueryObject`) above the daemon's one plus the live outer
-      `cargo.exe` wrapper processes of active `cargo heli …` clients (which
-      hold an idle handle from `CARGO_MAKEFLAGS` while waiting on
-      `cargo-heli.exe`, #148); on Linux, a descriptor of
-      the FIFO under `/proc/<pid>/fd` of the user's processes; on macOS, the
-      same through `proc_pidinfo`.
+      (`NtQueryObject`); on Linux, a descriptor of the FIFO under
+      `/proc/<pid>/fd` of the user's processes; on macOS, the same through
+      `proc_pidinfo`. Not counted are the daemon and the holders it knows
+      hold no slot of their own: the outer `cargo.exe` of an active
+      `cargo heli …` client on Windows (it opens the pool its
+      `CARGO_MAKEFLAGS` names, which cargo rewrites for `cargo-heli.exe` with
+      `--jobserver-fds=` beside `--jobserver-auth=`, and only waits, #148),
+      and the guardian of each exec with a command slot, which holds the pool
+      for a replacement daemon while this one counts the slot in `Σ lent`. On
+      Windows the known holders are listed before the handles are counted and
+      must still live after it, so one that comes or goes meanwhile counts as
+      another. A replacement daemon knows none of them, and waits.
     - Windows: `NtQuerySemaphore` for the count, then `ReleaseSemaphore`.
       Unix: `FIONREAD` on the FIFO, then writes.
   - The pool never grows beyond the target. The daemon drains, at any time,

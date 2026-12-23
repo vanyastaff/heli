@@ -34,7 +34,7 @@ use windows_sys::Win32::System::Threading::{
     SetEvent, WaitForMultipleObjects, WaitForSingleObject,
 };
 
-use super::{Opened, check_name};
+use super::{Holders, Opened, check_name};
 
 /// `SEMAPHORE_BASIC_INFORMATION`.
 #[repr(C)]
@@ -192,10 +192,15 @@ impl Jobserver {
         Ok(given)
     }
 
-    /// Whether a process other than this one (and `ignored_handles` known
-    /// outer `cargo.exe heli` wrapper processes that only wait on their
-    /// `cargo-heli` child) has the semaphore open.
-    pub fn held_by_others(&self, ignored_handles: u32) -> io::Result<bool> {
+    /// Who holds the semaphore besides this process: its handle count less
+    /// the daemon's one, and less one for each process of `known` (an outer
+    /// `cargo.exe heli` wrapper that only waits on its `cargo-heli` child, or
+    /// an exec's guardian) that held it while the handles were counted.
+    pub fn holders(&self, known: &dyn Fn() -> Vec<u32>) -> io::Result<Holders> {
+        // Listed before the count, and required to live after it: each then
+        // held its handle while the handles were counted. A process that came
+        // or went meanwhile is not excluded, and so counts as another.
+        let before = known();
         let mut information = PublicObjectBasicInformation::default();
         // SAFETY: a handle, and a buffer of the size given.
         let status = unsafe {
@@ -213,7 +218,18 @@ impl Jobserver {
                 status as u32
             )));
         }
-        Ok(information.handle_count > 1u32.saturating_add(ignored_handles))
+        let alive = before
+            .into_iter()
+            .filter(|&pid| is_process_alive(pid))
+            .count();
+        let excluded = u32::try_from(alive).unwrap_or(u32::MAX);
+        Ok(Holders {
+            others: information
+                .handle_count
+                .saturating_sub(1)
+                .saturating_sub(excluded),
+            excluded,
+        })
     }
 
     /// A waiter that takes slots as the processes on this semaphore do:
@@ -430,7 +446,7 @@ pub fn cargo_wrapper_pid(client_pid: u32) -> Option<u32> {
 }
 
 /// Whether process `pid` is still running.
-pub fn is_process_alive(pid: u32) -> bool {
+fn is_process_alive(pid: u32) -> bool {
     use windows_sys::Win32::Foundation::{CloseHandle, STILL_ACTIVE};
     use windows_sys::Win32::System::Threading::{
         GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,

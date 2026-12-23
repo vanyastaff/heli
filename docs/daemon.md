@@ -101,8 +101,8 @@ over instead, from its main thread:
 
 1. it stops listening, writes its record in `retiring/` in the state
    directory (`retiring-<session>/` on Windows: `<pid>.json`, its version,
-   since when, and its runs in flight as `status` shows them, rewritten as
-   they end), releases the pool's lock on Unix (a semaphore has none) and
+   since when, its runs in flight as `status` shows them, and the host-pool
+   slots it has taken for them, rewritten as they change), releases the pool's lock on Unix (a semaphore has none) and
    the state directory's lock, so the next client starts a new daemon at
    once, which adopts the pool;
 2. it stops governing the pool (it returns the slots it withheld; top-up

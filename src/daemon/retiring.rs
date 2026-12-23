@@ -164,6 +164,7 @@ mod tests {
             version: "0.0.6".to_owned(),
             since: 10,
             runs: Vec::new(),
+            held_slots: None,
         }
     }
 

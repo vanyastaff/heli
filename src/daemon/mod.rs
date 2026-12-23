@@ -194,7 +194,7 @@ pub fn main() -> ! {
         retiring_dir: locations.retiring_dir(),
         handing_over: AtomicBool::new(false),
         handed_over,
-        wrappers: Mutex::new(std::collections::BTreeMap::new()),
+        known_holders: Mutex::new(std::collections::BTreeMap::new()),
     });
     {
         let daemon = Arc::clone(&daemon);
@@ -204,9 +204,9 @@ pub fn main() -> ! {
             move || broker.lent()
         };
         let direct_runs = move || broker.has_direct_runs();
-        let ignored_handles = {
+        let known_holders = {
             let daemon = Arc::clone(&daemon);
-            move || daemon.live_wrapper_handles()
+            move || daemon.known_holders()
         };
         std::thread::spawn(move || {
             daemon.governor.run(
@@ -215,7 +215,7 @@ pub fn main() -> ! {
                 &daemon.log,
                 lent,
                 direct_runs,
-                ignored_handles,
+                known_holders,
                 &daemon.handed_over,
             )
         });
@@ -431,29 +431,31 @@ struct Daemon {
     handing_over: AtomicBool,
     /// Handed over: the governor and the accountant stop.
     handed_over: Arc<AtomicBool>,
-    /// On Windows, parent `cargo.exe` PIDs of active `cargo heli …` clients
-    /// that opened the host pool semaphore before spawning `cargo-heli.exe`
-    /// and now only wait on it (mapping PID -> active client count).
-    wrappers: Mutex<std::collections::BTreeMap<u32, usize>>,
+    /// The PIDs of processes that hold the host pool open for no slot of
+    /// their own, each with how many runs named it: the outer `cargo.exe` of
+    /// an active `cargo heli` client on Windows (it opened the semaphore
+    /// before it spawned `cargo-heli.exe`, and only waits), and the guardian
+    /// of an exec whose command slot the broker counts.
+    known_holders: Mutex<std::collections::BTreeMap<u32, usize>>,
 }
 
-/// Drops a tracked `cargo.exe` wrapper PID when its client connection ends.
-struct WrapperGuard<'a> {
+/// Keeps a process among the known holders of the host pool until it drops.
+struct KnownHolder<'a> {
     daemon: &'a Daemon,
     pid: u32,
 }
 
-impl Drop for WrapperGuard<'_> {
+impl Drop for KnownHolder<'_> {
     fn drop(&mut self) {
-        let mut wrappers = self
+        let mut holders = self
             .daemon
-            .wrappers
+            .known_holders
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        if let Some(count) = wrappers.get_mut(&self.pid) {
+        if let Some(count) = holders.get_mut(&self.pid) {
             *count = count.saturating_sub(1);
             if *count == 0 {
-                wrappers.remove(&self.pid);
+                holders.remove(&self.pid);
             }
         }
     }
@@ -637,36 +639,37 @@ impl Daemon {
     /// client to the same run in flight (single-flight, for a verify or
     /// test run: the same key, from any worktree).
     /// On Windows, tracks the parent `cargo.exe` PID of a `cargo heli …`
-    /// client whose environment had `CARGO` and this daemon's host-pool
-    /// `CARGO_MAKEFLAGS`: that `cargo.exe` holds 1 idle handle to the host
-    /// pool semaphore while waiting for `cargo-heli.exe` to exit (#148).
-    fn track_wrapper(&self, stream: &Stream, request: &RunRequest) -> Option<WrapperGuard<'_>> {
-        if request.var("CARGO").is_none()
-            || request.var(execute::MAKEFLAGS_VAR) != Some(self.pool.makeflags().as_os_str())
-        {
+    /// client whose environment had `CARGO` and a `CARGO_MAKEFLAGS` naming
+    /// this daemon's host pool: that `cargo.exe` holds 1 idle handle to the
+    /// host pool semaphore while waiting for `cargo-heli.exe` to exit (#148).
+    fn track_wrapper(&self, stream: &Stream, request: &RunRequest) -> Option<KnownHolder<'_>> {
+        request.var("CARGO")?;
+        let makeflags = request.var(execute::MAKEFLAGS_VAR)?;
+        if !self.pool.is_named_by(makeflags) {
             return None;
         }
         let pid = stream.peer_pid().and_then(crate::pool::cargo_wrapper_pid)?;
-        let mut wrappers = self.wrappers.lock().unwrap_or_else(PoisonError::into_inner);
-        *wrappers.entry(pid).or_insert(0) += 1;
-        Some(WrapperGuard { daemon: self, pid })
+        Some(self.known_holder(pid))
     }
 
-    /// How many distinct live `cargo.exe heli` wrapper processes currently
-    /// hold an idle handle to the host pool semaphore.
-    fn live_wrapper_handles(&self) -> u32 {
-        let pids: Vec<u32> = self
-            .wrappers
+    /// Counts process `pid` among the known holders of the host pool.
+    fn known_holder(&self, pid: u32) -> KnownHolder<'_> {
+        let mut holders = self
+            .known_holders
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        *holders.entry(pid).or_insert(0) += 1;
+        KnownHolder { daemon: self, pid }
+    }
+
+    /// The known holders of the host pool.
+    fn known_holders(&self) -> Vec<u32> {
+        self.known_holders
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .keys()
             .copied()
-            .collect();
-        let alive = pids
-            .into_iter()
-            .filter(|&pid| crate::pool::is_process_alive(pid))
-            .count();
-        u32::try_from(alive).unwrap_or(u32::MAX)
+            .collect()
     }
 
     fn run(&self, mut stream: Stream, request: RunRequest) {
@@ -1075,6 +1078,9 @@ impl Daemon {
             message: error.to_string(),
         })?;
         let tree = Arc::new(tree);
+        // Its guardian holds the host pool for a replacement daemon; this one
+        // counts its command slot already.
+        let _guardian = run.command_slot.then(|| self.known_holder(child.id()));
         // From here on its clients never run the command themselves.
         run.live.spawned();
         if !self.registry.run(run.id, Arc::clone(&tree))
@@ -1160,15 +1166,7 @@ impl Daemon {
         let place = session::here();
         let pool = self.pool.status();
         let retiring = retiring::live(&self.retiring_dir);
-        let retiring_slots: u32 = retiring
-            .iter()
-            .flat_map(|daemon| &daemon.runs)
-            .map(|run| run.slots)
-            .sum();
-        let external = pool
-            .in_use
-            .saturating_sub(self.broker.lent())
-            .saturating_sub(retiring_slots);
+        let external = self.external_slots(&retiring);
         Status {
             schema: status::SCHEMA,
             daemon: Some(status::Daemon {
@@ -1192,8 +1190,32 @@ impl Daemon {
             last_gc: self.accounts.last_gc(),
             unmet_budget: self.accounts.unmet_budget(),
             retiring,
-            external_slots: (external > 0).then_some(external),
+            top_up_blocked: self.governor.blocked(),
+            external_slots: external.filter(|&slots| slots > 0),
         }
+    }
+
+    /// The host-pool slots in use that no heli daemon took: bare cargos',
+    /// other jobserver clients', and lost ones. `None` when they cannot be
+    /// told from heli's own: a run draws from the host pool directly, or a
+    /// `retiring` daemon does not say what it holds.
+    fn external_slots(&self, retiring: &[retiring::Record]) -> Option<u32> {
+        if self.broker.has_direct_runs() {
+            return None;
+        }
+        let elsewhere = retiring
+            .iter()
+            .map(|daemon| daemon.held_slots)
+            .sum::<Option<u32>>()?;
+        Some(
+            self.pool
+                .unaccounted(|| self.broker.lent().saturating_add(elsewhere)),
+        )
+    }
+
+    /// The slots it holds for its runs, as its retiring record says.
+    fn held_slots(&self) -> Option<u32> {
+        (!self.broker.has_direct_runs()).then(|| self.broker.lent())
     }
 
     /// The runs in flight (and those that ended unfollowed), with the slots
@@ -1260,6 +1282,7 @@ impl Daemon {
             version: env!("CARGO_PKG_VERSION").to_owned(),
             since: clock::now(),
             runs,
+            held_slots: self.held_slots(),
         };
         let in_flight = || -> Vec<status::Run> {
             self.runs()
@@ -1316,9 +1339,11 @@ impl Daemon {
                 let ids = |runs: &[status::Run]| -> Vec<String> {
                     runs.iter().map(|run| run.id.clone()).collect()
                 };
-                if ids(&now) != ids(&runs) {
+                let held = self.held_slots();
+                if ids(&now) != ids(&runs) || held != first.held_slots {
                     runs = now;
                     first.runs = runs.clone();
+                    first.held_slots = held;
                     if let Err(error) = handover.update(&first) {
                         self.log
                             .write(&format!("cannot write the retiring record: {error}"));
