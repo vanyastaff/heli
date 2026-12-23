@@ -4,6 +4,7 @@
 //! ```toml
 //! [pool]
 //! slots = 16   # the host pool's size; default: the number of logical CPUs
+//! link_slots = 2   # heavy links at a time, on the host; default no cap
 //!
 //! [log]
 //! runs = 200           # run logs kept; default 200
@@ -54,7 +55,9 @@
 //!                      # script run once per store; default false
 //! shared_members = true # with shared_crates: the workspace's own crates
 //!                      # compiled once for worktrees with the same
-//!                      # sources; default false
+//!                      # sources, published only from committed ones that
+//!                      # have not changed since the run was keyed
+//!                      # (docs/build-store.md#shared-crates); default false
 //! crate_hours = 24     # tier 8: shared crates no build directory links
 //! ```
 //!
@@ -210,7 +213,9 @@ pub struct StoreConfig {
     /// directory (`crate::scripts`); default off.
     pub shared_scripts: bool,
     /// With `shared_crates`: a workspace's own crates are compiled once for
-    /// every worktree whose sources are the same (`crate::crates`); default
+    /// every worktree whose sources are the same (`crate::crates`). Entries
+    /// are published only from committed sources that have not changed
+    /// since the run was keyed (docs/build-store.md#shared-crates); default
     /// off.
     pub shared_members: bool,
     /// Tier 8: shared crates no build directory links, unused this many

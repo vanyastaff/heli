@@ -116,6 +116,9 @@ impl Accounts {
         evict::execute(&mut pass, now);
         let crate_age = self.config.crate_hours.unwrap_or(24).saturating_mul(3600);
         crate::store::home::prune_crate_cache(&self.state_dir, crate_age);
+        for store in crate::store::stores(&self.config, registry) {
+            crate::crates::sweep(&store);
+        }
         let unmet = pass.unmet_budget();
         self.note_budget(unmet);
         let mut lines = Vec::new();

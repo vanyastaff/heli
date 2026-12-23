@@ -49,7 +49,6 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 
 use crate::crates;
 
@@ -60,6 +59,10 @@ pub const VAR: &str = "HELI_SHARED_SCRIPTS";
 /// The build script's own program, beside the one cargo runs.
 const PROGRAM: &str = "heli-build-script";
 
+/// Marks, beside it, the program of a script of one of the workspace's own
+/// packages.
+const OWN: &str = "heli-build-script-own";
+
 /// Marks an `OUT_DIR` heli restored, beside it.
 const RESTORED: &str = ".heli-restored";
 
@@ -69,8 +72,13 @@ const RESTORED: &str = ".heli-restored";
 /// placeholder holds another.
 const SPELLINGS: [&str; 5] = ["", "-native", "-slashed", "-escaped", "-native-escaped"];
 
-/// The version of a kept run's layout and key.
-const SCHEMA: u32 = 1;
+/// The directory, in the store's `.crates/`, of the lists of the kept runs
+/// of each key.
+pub const INDEX: &str = ".scripts";
+
+/// The version of a kept run's layout and key. 2: the key is a BLAKE3
+/// digest, and the record lists the run's files.
+const SCHEMA: u32 = 2;
 
 /// An `OUT_DIR` larger than this is not kept.
 const LIMIT: u64 = 1 << 30;
@@ -87,6 +95,20 @@ pub fn enabled() -> bool {
 /// runs it from.
 pub fn program(dir: &Path) -> PathBuf {
     dir.join(format!("{PROGRAM}{}", std::env::consts::EXE_SUFFIX))
+}
+
+/// Records beside the program in `dir` whether its package is one of the
+/// workspace's own: cargo tells the script nothing of that, and heli stays
+/// in its place after the setting that shares such packages is gone.
+pub fn mark_own(dir: &Path, own: bool) -> std::io::Result<()> {
+    let marker = dir.join(OWN);
+    if own {
+        File::create(marker).map(drop)
+    } else if marker.is_file() {
+        fs::remove_file(marker)
+    } else {
+        Ok(())
+    }
 }
 
 /// The build script's own program, when this process stands in for one: it
@@ -185,6 +207,17 @@ struct Meta {
     /// The files in `out/` kept with the placeholder, `/` between the
     /// components of their paths.
     rewritten: Vec<String>,
+    /// Every file of the entry but its record and `used`, `/` between the
+    /// components of its path, with its length.
+    files: Vec<(String, u64)>,
+}
+
+/// Whether every file `meta` lists is in `entry` with its recorded length:
+/// half a kept run would be replayed as if it were all of it.
+fn whole(entry: &Path, meta: &Meta) -> bool {
+    meta.files.iter().all(|(name, length)| {
+        fs::metadata(entry.join(name)).is_ok_and(|file| file.is_file() && file.len() == *length)
+    })
 }
 
 impl Run {
@@ -198,6 +231,11 @@ impl Run {
         let crates = build.parent()?.parent()?.join(crates::DIR);
         let package = PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR")?);
         let local = crates::Members::of_package(&package);
+        // One of the workspace's own, and nothing says what state its
+        // sources are in: there is nothing to share its runs by.
+        if local.is_none() && program.with_file_name(OWN).is_file() {
+            return None;
+        }
         Some(Self {
             program: program.to_path_buf(),
             out,
@@ -211,46 +249,55 @@ impl Run {
     /// Replays a kept run, or runs the program and keeps the run; the exit
     /// code.
     fn run(&self, args: &[OsString]) -> i32 {
-        let Some(key) = self.key(args) else {
-            forget_restored(&self.out);
-            return plain(&self.program, args);
+        let key = match self.key(args) {
+            Ok(key) => key,
+            Err(why) => {
+                self.note("script-unshared", &why);
+                forget_restored(&self.out);
+                return plain(&self.program, args);
+            }
         };
-        if self.hit(&key) {
+        if self.hit(&key).is_ok() {
             return 0;
         }
         // One run of a key at a time: a second waits, then replays it.
-        let lock = fs::create_dir_all(self.crates.join(".locks"))
-            .and_then(|()| {
-                File::options()
-                    .create(true)
-                    .truncate(false)
-                    .write(true)
-                    .open(self.crates.join(".locks").join(&key))
-            })
-            .and_then(|file| file.lock().map(|()| file));
-        if lock.is_ok() && self.hit(&key) {
-            return 0;
-        }
+        let lock = crates::lock_key(&self.crates, &key);
+        let missed = match &lock {
+            Ok(_) => match self.hit(&key) {
+                Ok(()) => return 0,
+                Err(why) => why,
+            },
+            Err(error) => format!("no lock for its key: {error}"),
+        };
+        self.note("script-miss", &missed);
         self.miss(args, &key)
     }
 
+    /// Notes in the store's log what was done with this script, and why.
+    fn note(&self, what: &str, why: &str) {
+        let name = std::env::var("CARGO_PKG_NAME").unwrap_or_default();
+        crates::note(&self.crates, what, &name, why);
+    }
+
     /// The key of this run: what decides it before the program says what
-    /// else it read.
-    fn key(&self, args: &[OsString]) -> Option<String> {
-        let mut hasher = Sha256::new();
+    /// else it read. Else why it cannot be told.
+    fn key(&self, args: &[OsString]) -> Result<String, String> {
+        let mut hasher = blake3::Hasher::new();
         let mut field = |name: &str, value: &[u8]| {
-            hasher.update((name.len() as u64).to_le_bytes());
+            hasher.update(&(name.len() as u64).to_le_bytes());
             hasher.update(name.as_bytes());
-            hasher.update((value.len() as u64).to_le_bytes());
+            hasher.update(&(value.len() as u64).to_le_bytes());
             hasher.update(value);
         };
         field("schema", &SCHEMA.to_le_bytes());
-        field("program", crates::digest_of(&self.program)?.as_bytes());
+        let program = crates::digest_of(&self.program).ok_or("its program cannot be read")?;
+        field("program", program.as_bytes());
         if let Some(local) = &self.local {
             field("tree", local.tree.as_bytes());
         }
         for arg in args {
-            field("arg", &self.placeheld(arg.to_str()?.as_bytes()).0);
+            let arg = arg.to_str().ok_or("an argument is not UTF-8")?;
+            field("arg", &self.placeheld(arg.as_bytes()).0);
         }
         let mut vars: Vec<(String, String)> = std::env::vars_os()
             .filter_map(|(name, value)| Some((name.into_string().ok()?, value.into_string().ok()?)))
@@ -259,8 +306,105 @@ impl Run {
         vars.sort();
         for (name, value) in vars {
             field(&name, &self.placeheld(value.as_bytes()).0);
+            if name.starts_with("DEP_") {
+                for (path, content) in self.generated(&name, &value)? {
+                    field("dep", path.as_bytes());
+                    field("content", content.as_bytes());
+                }
+            }
         }
-        Some(crates::hex(&hasher.finalize()))
+        Ok(hasher.finalize().to_hex().to_string())
+    }
+
+    /// What the value of the `DEP_*` variable `name` names in the build
+    /// directory, each path (placeheld) with its content's digest: a
+    /// dependency's script generates there what this one reads (headers,
+    /// libraries), and the value is the same whatever it wrote. An error
+    /// where the value names the build directory in a way no path of it is
+    /// found, or what is there cannot be digested: the run is not shared.
+    fn generated(&self, name: &str, value: &str) -> Result<Vec<(String, String)>, String> {
+        // One path, or a list of them.
+        let listed = std::env::split_paths(value).chain(value.split(';').map(PathBuf::from));
+        let mut paths: Vec<PathBuf> = std::iter::once(PathBuf::from(value))
+            .chain(listed)
+            .map(|path| resolved(&path))
+            .filter(|path| path.starts_with(&self.build))
+            .collect();
+        paths.sort();
+        paths.dedup();
+        if paths.is_empty() && self.placeheld(value.as_bytes()).1 {
+            return Err(format!(
+                "{name} names the build directory in a form heli cannot follow"
+            ));
+        }
+        paths
+            .into_iter()
+            .map(|path| {
+                let spelled = self.placeheld_text(&path.to_string_lossy());
+                let content = self
+                    .content(&path)
+                    .map_err(|error| format!("cannot digest what {name} names: {error}"))?;
+                Ok((spelled, content.unwrap_or_default()))
+            })
+            .collect()
+    }
+
+    /// The digest of what is at `path`: a file's content, or for a
+    /// directory the names and contents of everything in it; `None` where
+    /// there is nothing. A text file, `path` itself or one in it, that
+    /// names `OUT_DIR` or the build directory is digested with the
+    /// placeholder, as it is kept, so that the same output of two build
+    /// directories has one digest. An error for a link, or more than
+    /// [`LIMIT`] bytes.
+    fn content(&self, path: &Path) -> std::io::Result<Option<String>> {
+        let kind = match fs::symlink_metadata(path) {
+            Ok(meta) => meta,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        if kind.is_symlink() {
+            return Err(std::io::Error::other(format!(
+                "{} is a link",
+                path.display()
+            )));
+        }
+        let mut hasher = blake3::Hasher::new();
+        let mut total = 0;
+        let mut add = |bytes: &[u8]| {
+            hasher.update(&(bytes.len() as u64).to_le_bytes());
+            hasher.update(bytes);
+        };
+        let (prefix, files) = if kind.is_dir() {
+            let files = files_in(path)?
+                .into_iter()
+                .map(|(below, name)| (path.join(below), name))
+                .collect();
+            ("dir:", files)
+        } else {
+            // Its name is in the variable's value, which the key holds.
+            ("", vec![(path.to_path_buf(), String::new())])
+        };
+        for (file, name) in files {
+            let length = fs::metadata(&file)?.len();
+            total += length;
+            if total > LIMIT {
+                return Err(std::io::Error::other("there is too much in it"));
+            }
+            add(name.as_bytes());
+            if length <= TEXT_LIMIT {
+                let bytes = fs::read(&file)?;
+                if std::str::from_utf8(&bytes).is_ok() {
+                    add(&self.placeheld(&bytes).0);
+                } else {
+                    add(&bytes);
+                }
+            } else {
+                let digest = crates::digest_of(&file)
+                    .ok_or_else(|| std::io::Error::other("a file cannot be read"))?;
+                add(digest.as_bytes());
+            }
+        }
+        Ok(Some(format!("{prefix}{}", hasher.finalize().to_hex())))
     }
 
     /// The paths that differ from one build directory to the next, in
@@ -340,66 +484,75 @@ impl Run {
         String::from_utf8_lossy(&self.placed(text.as_bytes())).into_owned()
     }
 
-    /// The kept runs of `key`, newest last: each is an entry of the shared
-    /// crates, `<crates>/<2 hex>/<hex>`.
+    /// The kept runs of `key`, newest last (`crates::variants`).
     fn kept(&self, key: &str) -> Vec<PathBuf> {
-        fs::read_to_string(self.index(key))
-            .unwrap_or_default()
-            .lines()
-            .filter(|line| line.len() > 2 && line.bytes().all(|byte| byte.is_ascii_hexdigit()))
-            .map(|line| self.crates.join(&line[..2]).join(&line[2..]))
-            .collect()
+        crates::variants(&self.crates, &self.index(key))
     }
 
     /// The file that lists the kept runs of `key`.
     fn index(&self, key: &str) -> PathBuf {
-        self.crates.join(".scripts").join(key)
+        self.crates.join(INDEX).join(key)
     }
 
     /// Replays a kept run of `key` whose variables and files are as it
-    /// recorded them; whether one was.
-    fn hit(&self, key: &str) -> bool {
+    /// recorded them; else why the newest of them does not serve.
+    fn hit(&self, key: &str) -> Result<(), String> {
+        let mut newest = None;
         for entry in self.kept(key).into_iter().rev() {
             let meta: Option<Meta> = fs::read(entry.join("meta.json"))
                 .ok()
                 .and_then(|bytes| serde_json::from_slice(&bytes).ok());
-            let Some(meta) = meta else {
+            let Some(meta) = meta.filter(|meta| meta.schema == SCHEMA) else {
+                newest.get_or_insert_with(|| "a kept run has no record".to_owned());
                 continue;
             };
-            if meta.schema != SCHEMA || !self.still(&meta) {
+            if let Some(changed) = self.changed(&meta) {
+                newest.get_or_insert(changed);
+                continue;
+            }
+            if !whole(&entry, &meta) {
+                newest.get_or_insert_with(|| "a kept run's files are not whole".to_owned());
                 continue;
             }
             let (Ok(stdout), Ok(stderr)) = (
                 fs::read(entry.join("stdout")),
                 fs::read(entry.join("stderr")),
             ) else {
+                newest.get_or_insert_with(|| "a kept run cannot be read".to_owned());
                 continue;
             };
-            if self.restore(&entry, &meta).is_err() {
+            if let Err(error) = self.restore(&entry, &meta) {
                 // Half an `OUT_DIR` is none: the program builds it.
                 let _ = empty(&self.out);
+                newest.get_or_insert_with(|| format!("cannot restore a kept run: {error}"));
                 continue;
             }
             let _ = std::io::stderr().write_all(&self.placed(&stderr));
             let _ = std::io::stdout().write_all(&self.placed(&stdout));
             // Its last use, for eviction.
             let _ = File::create(entry.join("used"));
-            return true;
+            self.note("script-hit", "");
+            return Ok(());
         }
-        false
+        Err(newest.unwrap_or_else(|| "no kept run".to_owned()))
     }
 
-    /// Whether the variables and files `meta` recorded are as they were.
-    fn still(&self, meta: &Meta) -> bool {
-        meta.env.iter().all(|(name, value)| {
+    /// The first variable or file `meta` recorded that is not as it was.
+    fn changed(&self, meta: &Meta) -> Option<String> {
+        let variable = meta.env.iter().find(|(name, value)| {
             std::env::var(name)
                 .ok()
                 .map(|now| self.placeheld_text(&now))
-                == *value
-        }) && meta
-            .read
-            .iter()
-            .all(|(path, digest)| crates::digest_of(Path::new(&self.placed_text(path))) == *digest)
+                != *value
+        });
+        if let Some((name, _)) = variable {
+            return Some(format!("the variable {name} differs"));
+        }
+        meta.read.iter().find_map(|(path, digest)| {
+            let path = self.placed_text(path);
+            (self.content(Path::new(&path)).ok().as_ref() != Some(digest))
+                .then(|| format!("the file {path} differs"))
+        })
     }
 
     /// Makes `OUT_DIR` a copy of what `entry` holds, with this build
@@ -463,29 +616,25 @@ impl Run {
         if !status.success() {
             return status.code().unwrap_or(1);
         }
-        // A run that cannot be kept is still a run that succeeded.
-        let _ = self.keep(key, &stdout, &stderr);
+        // A run that cannot be kept is still a run that succeeded. cargo
+        // shows no stderr of a script that did: the log says why.
+        if let Err(error) = self.keep(key, &stdout, &stderr) {
+            self.note("script-unkept", &error.to_string());
+        }
         0
     }
 
     /// Keeps the run that printed `stdout` and `stderr` and left `OUT_DIR`
     /// as it is, among those of `key`.
     fn keep(&self, key: &str, stdout: &[u8], stderr: &[u8]) -> std::io::Result<()> {
+        if let Some(why) = self.local.as_ref().and_then(crates::Members::unpublishable) {
+            return Err(std::io::Error::other(why));
+        }
         let text = String::from_utf8_lossy(stdout);
         let env = self.named_variables(&text);
         let read = self.named_files(&text)?;
-        let staging = self.crates.join(".staging").join(format!(
-            "{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(0, |since| since.as_nanos())
-        ));
-        let kept = self.stage(&staging, stdout, stderr, env, read, key);
-        if kept.is_err() {
-            let _ = fs::remove_dir_all(&staging);
-        }
-        kept
+        let staging = crates::Staging::new(&self.crates)?;
+        self.stage(&staging.dir, stdout, stderr, env, read, key)
     }
 
     /// Writes the run into `staging`, publishes it as an entry and lists
@@ -536,48 +685,31 @@ impl Run {
         }
         fs::write(staging.join("stdout"), self.placeheld(stdout).0)?;
         fs::write(staging.join("stderr"), self.placeheld(stderr).0)?;
+        let files = files_in(staging)?
+            .into_iter()
+            .map(|(path, name)| Ok((name, fs::metadata(staging.join(path))?.len())))
+            .collect::<std::io::Result<_>>()?;
         let meta = Meta {
             schema: SCHEMA,
             crate_name: std::env::var("CARGO_PKG_NAME").unwrap_or_default(),
             env,
             read,
             rewritten,
+            files,
         };
         let record = serde_json::to_vec(&meta).map_err(std::io::Error::other)?;
         fs::write(staging.join("meta.json"), &record)?;
         File::create(staging.join("used"))?;
         // The variables and files the run named tell it from the others
         // of its key.
-        let mut hasher = Sha256::new();
-        hasher.update(key.as_bytes());
-        hasher.update(&record);
-        let name = crates::hex(&hasher.finalize());
-        let entry = self.crates.join(&name[..2]).join(&name[2..]);
-        if let Some(parent) = entry.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        if fs::rename(staging, &entry).is_err() {
-            // The same run is kept already.
-            fs::remove_dir_all(staging)?;
-        }
-        let index = self.index(key);
-        if let Some(parent) = index.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        // Listed with the runs still there: eviction takes entries, and
-        // knows nothing of this list.
-        let mut listed: Vec<String> = self
-            .kept(key)
-            .iter()
-            .filter(|entry| entry.join("meta.json").is_file())
-            .filter_map(|entry| {
-                let outer = entry.parent()?.file_name()?.to_str()?;
-                Some(format!("{outer}{}", entry.file_name()?.to_str()?))
-            })
-            .filter(|listed| *listed != name)
-            .collect();
-        listed.push(name);
-        fs::write(&index, listed.join("\n") + "\n")
+        crates::publish_variant(
+            &self.crates,
+            &self.index(key),
+            key,
+            &record,
+            staging,
+            |entry| whole(entry, &meta),
+        )
     }
 
     /// The variables `stdout` names (`rerun-if-env-changed`), each with
@@ -597,37 +729,59 @@ impl Run {
         named
     }
 
-    /// The files `stdout` names (`rerun-if-changed`) outside the script's
-    /// package, each with its digest. An error for a directory there: what
-    /// it holds is not recorded.
+    /// The files `stdout` names (`rerun-if-changed`), each with its digest,
+    /// but for those of its own `OUT_DIR`, which are kept with the run, and
+    /// those of an immutable package.
+    ///
+    /// A package of the workspace's own is not immutable, and the tree in
+    /// the run's key holds neither what git ignores nor git's own files: so
+    /// everything it names in the workspace is recorded, a directory by all
+    /// it holds. An error for what cannot be recorded: git's own files (two
+    /// checkouts with the same files may be at other commits), a directory
+    /// that holds them, a file outside the workspace, a directory outside a
+    /// registry package.
     fn named_files(&self, stdout: &str) -> std::io::Result<Vec<(String, Option<String>)>> {
+        let refused = |why: &str| Err(std::io::Error::other(why.to_owned()));
+        let out = resolved(&self.out);
+        let root = self
+            .local
+            .as_ref()
+            .map(|local| resolved(Path::new(&local.root)));
         let mut named = Vec::new();
         for path in directives(stdout, "rerun-if-changed") {
             // cargo runs a build script in its package's directory.
             let path = resolved(&self.package.join(path));
-            if path.starts_with(&self.package) {
+            if path.starts_with(&out) {
                 continue;
             }
-            if let Some(local) = &self.local {
-                // The run's key holds the state of everything in the
-                // workspace; a file elsewhere (git's own, by which a script
-                // tells the commit) is this worktree's alone.
-                if path.starts_with(&local.root) {
-                    continue;
+            match &root {
+                None if path.starts_with(&self.package) => continue,
+                None => {
+                    if path.is_dir() {
+                        return refused("the build script watches a directory outside its package");
+                    }
                 }
-                if !path.starts_with(&self.build) {
-                    return Err(std::io::Error::other(
-                        "the build script of a workspace's package watches a file outside the workspace",
-                    ));
+                Some(root) => {
+                    let inside = path.starts_with(root);
+                    if !inside && !path.starts_with(&self.build) {
+                        return refused(
+                            "the build script of a workspace's package watches a file outside the workspace",
+                        );
+                    }
+                    if path.components().any(|part| part.as_os_str() == ".git")
+                        || path.join(".git").exists()
+                    {
+                        return refused("the build script watches git's own files");
+                    }
+                    if !inside && path.is_dir() {
+                        return refused(
+                            "the build script watches a directory outside the workspace",
+                        );
+                    }
                 }
-            }
-            if path.is_dir() {
-                return Err(std::io::Error::other(
-                    "the build script watches a directory outside its package",
-                ));
             }
             let spelled = self.placeheld_text(&path.to_string_lossy());
-            named.push((spelled, crates::digest_of(&path)));
+            named.push((spelled, self.content(&path)?));
         }
         named.sort();
         named.dedup();
@@ -853,6 +1007,30 @@ mod tests {
         }
     }
 
+    /// A `DEP_*` value may name one file: its text is digested as that of
+    /// a file in a named directory is, the same in every build directory.
+    #[test]
+    fn a_file_a_dependency_names_is_digested_with_placeholders() {
+        let dir = crate::test_tmp::tempdir();
+        let content = |name: &str| {
+            let build = dir.path().join(name);
+            let out = build.join("out");
+            fs::create_dir_all(&out).unwrap();
+            let file = out.join("foo.pc");
+            fs::write(&file, format!("prefix={}\n", out.display())).unwrap();
+            run_in(&build).content(&file).expect("a digest")
+        };
+        assert_eq!(content("first"), content("second"));
+
+        #[cfg(unix)]
+        {
+            let build = dir.path().join("first");
+            let link = build.join("out").join("link.pc");
+            std::os::unix::fs::symlink("foo.pc", &link).unwrap();
+            assert!(run_in(&build).content(&link).is_err());
+        }
+    }
+
     #[test]
     fn directives_are_read_in_both_spellings() {
         // cargo reads a line without the space around it.
@@ -1044,6 +1222,81 @@ mod tests {
         forget_restored(&second.out);
         assert_eq!(fs::read_dir(&second.out).unwrap().count(), 0);
         assert!(!marker(&second.out).exists());
+    }
+
+    /// A kept run that lost a file is not replayed, and the next run of its
+    /// key takes its place.
+    #[test]
+    fn a_kept_run_that_lost_a_file_is_not_replayed_and_is_replaced() {
+        let dir = crate::test_tmp::tempdir();
+        let run = run_in(&dir.path().join("store").join("c2").join("bc1f29c69ee791"));
+        fs::create_dir_all(&run.out).unwrap();
+        fs::write(run.out.join("a.h"), "#define A 1\n").unwrap();
+        run.keep("0123abcd", b"", b"").expect("kept");
+        let entry = run.kept("0123abcd").pop().expect("an entry");
+        fs::remove_file(entry.join("out").join("a.h")).unwrap();
+
+        assert!(run.hit("0123abcd").is_err(), "half a run was replayed");
+
+        run.keep("0123abcd", b"", b"").expect("kept again");
+        assert_eq!(run.hit("0123abcd"), Ok(()));
+        assert!(entry.join("out").join("a.h").is_file());
+    }
+
+    /// What a script watches in its own `OUT_DIR` is kept with it, and is
+    /// not there before the run is replayed: it is not one to check.
+    #[test]
+    fn a_watched_file_of_its_own_out_dir_is_not_checked() {
+        let dir = crate::test_tmp::tempdir();
+        let run = run_in(&dir.path().join("store").join("c2").join("bc1f29c69ee791"));
+        fs::create_dir_all(&run.out).unwrap();
+        fs::write(run.out.join("made.txt"), "x").unwrap();
+        let printed = format!(
+            "cargo:rerun-if-changed={}\n",
+            run.out.join("made.txt").display()
+        );
+        assert_eq!(run.named_files(&printed).expect("named"), []);
+    }
+
+    /// A workspace package's script: the tree in its key holds no ignored
+    /// file and nothing of git's, so what it watches is recorded and
+    /// checked, and git's own files are not kept.
+    #[test]
+    fn what_a_workspace_script_watches_is_recorded_and_checked() {
+        let dir = crate::test_tmp::tempdir();
+        let root = dir.path().join("workspace");
+        let mut run = run_in(&dir.path().join("store").join("c2").join("bc1f29c69ee791"));
+        run.package = root.join("member");
+        run.local = Some(crates::Members {
+            root: root.clone().into_os_string(),
+            tree: "tree".to_owned(),
+            stamp: None,
+        });
+        fs::create_dir_all(run.package.join("proto")).unwrap();
+        fs::create_dir_all(root.join(".git")).unwrap();
+        fs::write(root.join(".git").join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        fs::write(run.package.join(".env"), "A=1").unwrap();
+        fs::write(run.package.join("proto").join("a.proto"), "a").unwrap();
+        let watching = |path: &str| format!("cargo:rerun-if-changed={path}\n");
+        let record = |run: &Run, path: &str| Meta {
+            schema: SCHEMA,
+            crate_name: String::new(),
+            env: Vec::new(),
+            read: run.named_files(&watching(path)).expect("named"),
+            rewritten: Vec::new(),
+            files: Vec::new(),
+        };
+
+        for (path, changed) in [(".env", ".env"), ("proto", "proto/b.proto")] {
+            let meta = record(&run, path);
+            assert_eq!(meta.read.len(), 1, "{path}: {:?}", meta.read);
+            assert_eq!(run.changed(&meta), None, "{path}");
+            fs::write(run.package.join(changed), "other").unwrap();
+            assert!(run.changed(&meta).is_some(), "{path} changed unseen");
+        }
+        for path in ["../.git/HEAD", "..", "../.git"] {
+            assert!(run.named_files(&watching(path)).is_err(), "{path} was kept");
+        }
     }
 
     #[test]

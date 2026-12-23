@@ -966,7 +966,7 @@ impl Daemon {
         // its sources (`crate::crates`).
         let members = key
             .as_ref()
-            .and_then(|key| crate::crates::Members::of(request, key.snapshot.identity()));
+            .and_then(|key| crate::crates::Members::of(request, &key.snapshot));
         let mut run = Execution {
             request,
             epoch,

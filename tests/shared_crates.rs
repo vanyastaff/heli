@@ -77,6 +77,49 @@ fn vendor(fixture: &Fixture) -> PathBuf {
             ),
         ],
     );
+    vendored(
+        &root.join("heli-links-sys"),
+        &[
+            (
+                "Cargo.toml",
+                "[package]\nname='heli-links-sys'\nversion='1.0.0'\nedition='2021'\n\
+                 links='heli_links'\nbuild='build.rs'\n",
+            ),
+            (
+                "build.rs",
+                "fn main() {\n    let out = std::env::var(\"OUT_DIR\").unwrap();\n    \
+                 let flavor = std::env::var(\"HELI_TEST_FLAVOR\").unwrap_or_default();\n    \
+                 std::fs::create_dir_all(format!(\"{out}/include\")).unwrap();\n    \
+                 std::fs::write(format!(\"{out}/include/flavor.h\"), flavor).unwrap();\n    \
+                 println!(\"cargo::rerun-if-env-changed=HELI_TEST_FLAVOR\");\n    \
+                 println!(\"cargo:include={out}/include\");\n}\n",
+            ),
+            ("src/lib.rs", ""),
+        ],
+    );
+    vendored(
+        &root.join("heli-links-user"),
+        &[
+            (
+                "Cargo.toml",
+                "[package]\nname='heli-links-user'\nversion='1.0.0'\nedition='2021'\n\
+                 build='build.rs'\n[dependencies]\nheli-links-sys='=1.0.0'\n",
+            ),
+            (
+                "build.rs",
+                "use std::io::Write;\n\
+                 fn main() {\n    let out = std::env::var(\"OUT_DIR\").unwrap();\n    \
+                 if let Ok(runs) = std::env::var(\"HELI_TEST_SCRIPT_RUNS\") {\n        \
+                 let mut runs = std::fs::OpenOptions::new().create(true).append(true)\
+                 .open(runs).unwrap();\n        runs.write_all(b\"run\\n\").unwrap();\n    }\n    \
+                 let include = std::env::var(\"DEP_HELI_LINKS_INCLUDE\").unwrap();\n    \
+                 let flavor = std::fs::read_to_string(format!(\"{include}/flavor.h\")).unwrap();\n    \
+                 std::fs::write(format!(\"{out}/seen.txt\"), flavor).unwrap();\n    \
+                 println!(\"cargo::rerun-if-changed=build.rs\");\n}\n",
+            ),
+            ("src/lib.rs", "pub fn value() -> u32 { 12 }\n"),
+        ],
+    );
     root
 }
 
@@ -185,6 +228,33 @@ fn heli_in(fixture: &Fixture, dir: &Path, args: &[&str]) {
     assert_success(&output, &format!("cargo heli {}", args.join(" ")));
 }
 
+/// Commits everything in `root`, as a worktree an agent has just made holds
+/// the sources of a commit.
+fn commit(root: &Path) {
+    for args in [
+        &["add", "-A"][..],
+        &[
+            "-c",
+            "user.name=heli",
+            "-c",
+            "user.email=heli@example.invalid",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "--quiet",
+            "--message",
+            "sources",
+        ],
+    ] {
+        let git = std::process::Command::new("git")
+            .args(args)
+            .current_dir(root)
+            .output()
+            .expect("run git");
+        assert_success(&git, "git commit");
+    }
+}
+
 /// The entries of the store's shared crates, each with its record.
 fn entries(store: &Path) -> Vec<(PathBuf, Value)> {
     let mut entries = Vec::new();
@@ -275,6 +345,19 @@ fn a_dependency_is_compiled_once_and_linked_into_every_build_directory() {
         assert_eq!(first.ino(), second.ino(), "one file, linked twice");
         assert_eq!(first.nlink(), 3, "the entry's and two build directories'");
     }
+    // What the wrapper did with each is on record.
+    let log = std::fs::read_to_string(store.join(".crates").join("log")).expect("the log");
+    let logged = |what: &str| {
+        log.lines()
+            .filter(|line| {
+                line.split_whitespace()
+                    .skip(1)
+                    .take(2)
+                    .eq([what, "heli_shared_dep"])
+            })
+            .count()
+    };
+    assert_eq!((logged("miss"), logged("hit")), (1, 1), "{log}");
     // The consumers' crates are their own.
     assert_eq!(built(&store, "libconsumer-").len(), 2);
 
@@ -542,6 +625,67 @@ fn a_build_script_runs_once_for_every_build_directory() {
     assert_eq!(ran(), 2);
     let flavors: Vec<String> = out_dirs().into_iter().map(|(_, flavor)| flavor).collect();
     assert_eq!(flavors.iter().filter(|flavor| flavor.is_empty()).count(), 1);
+
+    // What was done with the script's runs is said in the store's log.
+    let log = std::fs::read_to_string(store.join(".crates").join("log")).expect("the log");
+    for what in [
+        "script-miss heli-script-dep no kept run",
+        "script-miss heli-script-dep the variable HELI_TEST_FLAVOR differs",
+        "script-hit heli-script-dep",
+    ] {
+        assert!(log.contains(what), "no `{what}` in:\n{log}");
+    }
+}
+
+/// A script that reads what its dependency generated (`DEP_*` names a
+/// directory in the build directory) is run again where that differs: the
+/// variable says only where to look.
+#[test]
+fn a_script_runs_again_when_what_its_dependency_generated_differs() {
+    let fixture = Fixture::new("basic");
+    let store = fixture.path("store");
+    fixture.configure(&format!(
+        "[store]\npaths = ['{}']\nshared_crates = true\nshared_scripts = true\n",
+        store.display()
+    ));
+    let vendor = vendor(&fixture);
+    let runs = fixture.path("script-runs");
+    let build = |name: &str, flavor: &str| {
+        let project = project_on(&fixture, name, &vendor, "heli-links-user");
+        let output = fixture
+            .heli(["--cache", "off", "build", "--quiet"])
+            .current_dir(&project)
+            .env_remove("CARGO_TARGET_DIR")
+            .env("HELI_TEST_SCRIPT_RUNS", &runs)
+            .env("HELI_TEST_FLAVOR", flavor)
+            .output()
+            .expect("run heli");
+        assert_success(&output, "cargo heli build");
+    };
+    let ran = || {
+        std::fs::read_to_string(&runs)
+            .unwrap_or_default()
+            .lines()
+            .count()
+    };
+    let seen = || -> Vec<String> {
+        let mut seen: Vec<String> = artifacts(&store, "seen", ".txt")
+            .iter()
+            .map(|path| std::fs::read_to_string(path).expect("seen.txt"))
+            .collect();
+        seen.sort();
+        seen
+    };
+
+    build("first", "plain");
+    build("second", "salty");
+    assert_eq!(seen(), ["plain", "salty"], "a stale OUT_DIR was replayed");
+    assert_eq!(ran(), 2);
+
+    // The same headers in a third build directory: the first run serves.
+    build("third", "plain");
+    assert_eq!(seen(), ["plain", "plain", "salty"]);
+    assert_eq!(ran(), 2, "the same dependency output ran the script again");
 }
 
 /// Without `shared_scripts`, each build directory runs the script itself.
@@ -594,6 +738,10 @@ fn a_workspace_crate_is_compiled_once_for_worktrees_with_the_same_sources() {
     let first = project(&fixture, "first", &vendor);
     let second = project(&fixture, "second", &vendor);
     let third = project(&fixture, "third", &vendor);
+    let fourth = project(&fixture, "fourth", &vendor);
+    commit(&first);
+    commit(&second);
+    commit(&third);
 
     heli_in(&fixture, &first, &["build", "--quiet"]);
     assert_eq!(entries_of(&store, "consumer"), 1);
@@ -610,19 +758,23 @@ fn a_workspace_crate_is_compiled_once_for_worktrees_with_the_same_sources() {
         std::fs::read(&rlibs[1]).expect("read")
     );
 
-    // One source differs in the third: its crate is its own.
-    write(
-        &third.join("src/lib.rs"),
-        "pub fn value() -> u32 { heli_shared_dep::value() + 0 }\n\
-         #[test] fn reads_the_dependency() { assert_eq!(value(), 12); }\n",
-    );
+    // One source differs in the third, not committed: its crate is its
+    // own, and an edit in progress makes no entry.
+    let edited = "pub fn value() -> u32 { heli_shared_dep::value() + 0 }\n\
+                  #[test] fn reads_the_dependency() { assert_eq!(value(), 12); }\n";
+    write(&third.join("src/lib.rs"), edited);
     heli_in(&fixture, &third, &["build", "--quiet"]);
+    assert_eq!(entries_of(&store, "consumer"), 1);
+    // Committed, the sources of the fourth are shared again.
+    write(&fourth.join("src/lib.rs"), edited);
+    commit(&fourth);
+    heli_in(&fixture, &fourth, &["build", "--quiet"]);
     assert_eq!(entries_of(&store, "consumer"), 2);
     let rlibs = built(&store, "libconsumer-");
-    assert_eq!(rlibs.len(), 3, "{rlibs:?}");
+    assert_eq!(rlibs.len(), 4, "{rlibs:?}");
 
     // What was linked is what each worktree's sources say.
-    for project in [&first, &second, &third] {
+    for project in [&first, &second, &third, &fourth] {
         heli_in(&fixture, project, &["test", "--quiet"]);
     }
 }
@@ -672,6 +824,7 @@ fn a_workspace_crates_build_script_runs_once_for_worktrees_with_the_same_sources
             let project = project(&fixture, name, &vendor);
             write(&project.join("build.rs"), script);
             write(&project.join("src/lib.rs"), source);
+            commit(&project);
             project
         })
         .collect();
@@ -702,6 +855,87 @@ fn a_workspace_crates_build_script_runs_once_for_worktrees_with_the_same_sources
     for project in &projects {
         heli(project, "test");
     }
+}
+
+/// A file git ignores is in no tree digest: a workspace package's script
+/// that watches one is replayed only where it holds the same.
+#[test]
+fn a_workspace_script_runs_again_where_an_ignored_file_it_watches_differs() {
+    let fixture = Fixture::new("basic");
+    let store = fixture.path("store");
+    fixture.configure(&format!(
+        "[store]\npaths = ['{}']\nshared_crates = true\nshared_scripts = true\n\
+         shared_members = true\n",
+        store.display()
+    ));
+    let vendor = vendor(&fixture);
+    let script = "fn main() {\n    \
+        let out = std::env::var(\"OUT_DIR\").unwrap();\n    \
+        let text = std::fs::read_to_string(\".env\").unwrap();\n    \
+        std::fs::write(format!(\"{out}/env.txt\"), text).unwrap();\n    \
+        println!(\"cargo::rerun-if-changed=.env\");\n}\n";
+    for (name, env) in [("first", "one"), ("second", "two")] {
+        let project = project(&fixture, name, &vendor);
+        write(&project.join(".gitignore"), "target/\n.env\n");
+        write(&project.join(".env"), env);
+        write(&project.join("build.rs"), script);
+        commit(&project);
+        heli_in(&fixture, &project, &["build", "--quiet"]);
+    }
+    let mut seen: Vec<String> = artifacts(&store, "env", ".txt")
+        .iter()
+        .map(|path| std::fs::read_to_string(path).expect("env.txt"))
+        .collect();
+    seen.sort();
+    assert_eq!(seen, ["one", "two"]);
+
+    // The setting goes, and heli stays in the script's place: the script is
+    // still one of the workspace's, whose package is not immutable.
+    fixture.configure(&format!(
+        "[store]\npaths = ['{}']\nshared_crates = true\nshared_scripts = true\n",
+        store.display()
+    ));
+    let first = fixture.path("first");
+    for env in ["three", "four"] {
+        write(&first.join(".env"), env);
+        heli_in(&fixture, &first, &["build", "--quiet"]);
+    }
+    let seen: Vec<String> = artifacts(&store, "env", ".txt")
+        .iter()
+        .map(|path| std::fs::read_to_string(path).expect("env.txt"))
+        .collect();
+    assert!(seen.contains(&"four".to_owned()), "stale: {seen:?}");
+}
+
+/// What a crate reads without telling is as it is when it compiles, not as
+/// it was when the run was keyed: where the sources changed meanwhile,
+/// nothing is published under the key.
+#[test]
+fn a_crate_compiled_after_its_sources_changed_is_not_published() {
+    let fixture = Fixture::new("basic");
+    let store = fixture.path("store");
+    fixture.configure(&format!(
+        "[store]\npaths = ['{}']\nshared_crates = true\nshared_members = true\n",
+        store.display()
+    ));
+    let vendor = vendor(&fixture);
+    let project = project(&fixture, "first", &vendor);
+    // The script edits a source after the run is keyed and before the
+    // crate compiles, as an agent does during a long build.
+    write(
+        &project.join("build.rs"),
+        "fn main() {\n    \
+         std::fs::write(\"template.txt\", \"edited\").unwrap();\n    \
+         println!(\"cargo::rerun-if-changed=build.rs\");\n}\n",
+    );
+    write(&project.join("template.txt"), "as keyed");
+    commit(&project);
+    heli_in(&fixture, &project, &["build", "--quiet"]);
+
+    assert_eq!(entries_of(&store, "consumer"), 0);
+    let log = std::fs::read_to_string(store.join(".crates").join("log")).expect("the log");
+    let why = "unshared consumer the sources changed since the run was keyed";
+    assert!(log.contains(why), "no `{why}` in:\n{log}");
 }
 
 /// A workspace's own crate that compiles its directory in is another
@@ -767,4 +1001,233 @@ fn without_the_setting_nothing_is_shared() {
 
 fn spelled(path: &Path) -> PathBuf {
     std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+/// A crate that compiles in a variable the key does not hold
+/// (`option_env!`) has an entry for each value: none replaces another, and
+/// a value seen before is linked, not compiled again.
+#[test]
+fn builds_that_differ_in_a_variable_keep_their_own_entries() {
+    let fixture = Fixture::new("basic");
+    let store = fixture.path("store");
+    fixture.configure(&format!(
+        "[store]\npaths = ['{}']\nshared_crates = true\n",
+        store.display()
+    ));
+    let vendor = vendor(&fixture);
+    vendored(
+        &vendor.join("heli-env-dep"),
+        &[
+            (
+                "Cargo.toml",
+                "[package]\nname='heli-env-dep'\nversion='1.0.0'\nedition='2021'\n",
+            ),
+            (
+                "src/lib.rs",
+                "pub fn value() -> u32 { if option_env!(\"HELI_TEST_X\").is_some() { 12 } else { 0 } }\n",
+            ),
+        ],
+    );
+    let build = |name: &str, x: &str| {
+        let project = project_on(&fixture, name, &vendor, "heli-env-dep");
+        let output = fixture
+            .heli(["--cache", "off", "build", "--quiet"])
+            .current_dir(&project)
+            .env_remove("CARGO_TARGET_DIR")
+            .env("HELI_TEST_X", x)
+            .output()
+            .expect("run heli");
+        assert_success(&output, "cargo heli build");
+    };
+    build("first", "1");
+    let first = entries(&store);
+    build("second", "2");
+    build("third", "1");
+
+    assert_eq!(entries_of(&store, "heli_env_dep"), 2);
+    let log = std::fs::read_to_string(store.join(".crates").join("log")).expect("the log");
+    let logged = |what: &str| {
+        log.lines()
+            .filter(|line| {
+                let mut words = line.split_whitespace().skip(1);
+                words.next() == Some(what) && words.next() == Some("heli_env_dep")
+            })
+            .count()
+    };
+    assert_eq!((logged("miss"), logged("hit")), (2, 1), "{log}");
+    for (entry, record) in &first {
+        assert_eq!(
+            entries(&store)
+                .iter()
+                .find(|(path, _)| path == entry)
+                .map(|(_, record)| record),
+            Some(record),
+            "a published entry changed: {}",
+            entry.display()
+        );
+    }
+}
+
+/// The daemon removes what a killed compilation left without `gc`, and
+/// with no budget or floor to be over.
+#[test]
+fn the_daemon_removes_what_a_killed_compilation_left() {
+    let fixture = Fixture::new("basic");
+    let store = fixture.path("store");
+    fixture.configure(&format!("[store]\npaths = ['{}']\n", store.display()));
+    let dead = store.join(".crates").join(".staging").join("1-dead");
+    write(&dead.join("files").join("lib.rlib"), "partial");
+    write(&dead.with_extension("lock"), "");
+
+    let output = fixture
+        .heli(["--cache", "off", "build", "--quiet", "-p", "echo-args"])
+        .output()
+        .expect("run heli");
+    assert_success(&output, "cargo heli build");
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    while dead.exists() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the leftover stays:\n{}",
+            fixture.daemon_log()
+        );
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+}
+
+/// What a killed compilation left in the store's staging directory is
+/// removed by `gc`; what a live one holds stays.
+#[test]
+fn gc_removes_what_a_killed_compilation_left() {
+    let fixture = Fixture::new("basic");
+    let store = fixture.path("store");
+    fixture.configure(&format!("[store]\npaths = ['{}']\n", store.display()));
+    let staging = store.join(".crates").join(".staging");
+    for name in ["1-dead", "2-live"] {
+        write(
+            &staging.join(name).join("files").join("lib.rlib"),
+            "partial",
+        );
+    }
+    write(&staging.join("1-dead.lock"), "");
+    let live = std::fs::File::create(staging.join("2-live.lock")).expect("a lock");
+    live.lock().expect("hold the lock");
+    // The locks of keys: one of a key long without an entry, one held.
+    let locks = store.join(".crates").join(".locks");
+    let day_old = std::time::SystemTime::now() - std::time::Duration::from_secs(48 * 60 * 60);
+    let [unused, held] = ["0123abcd", "4567ef01"].map(|key| {
+        write(&locks.join(key), "");
+        let lock = std::fs::File::options()
+            .write(true)
+            .open(locks.join(key))
+            .expect("a lock");
+        lock.set_modified(day_old).expect("date the lock");
+        lock
+    });
+    held.lock().expect("hold the lock");
+    drop(unused);
+
+    let output = fixture.heli(["gc"]).output().expect("run heli gc");
+    assert_success(&output, "cargo heli gc");
+
+    assert!(!staging.join("1-dead").exists(), "the dead staging stayed");
+    assert!(!staging.join("1-dead.lock").exists());
+    assert!(!locks.join("0123abcd").exists(), "an unused lock stayed");
+    assert!(locks.join("4567ef01").exists(), "a held lock was removed");
+    assert!(
+        staging.join("2-live").is_dir(),
+        "a live staging was removed"
+    );
+}
+
+/// A link slot is for linking: a build that finds everything it would link
+/// in the store needs none.
+#[test]
+fn a_cache_hit_takes_no_link_slot() {
+    let fixture = Fixture::new("basic");
+    let store = fixture.path("store");
+    fixture.configure(&format!(
+        "[store]\npaths = ['{}']\nshared_crates = true\n[pool]\nlink_slots = 1\n",
+        store.display()
+    ));
+    let vendor = vendor(&fixture);
+    let first = project(&fixture, "first", &vendor);
+    let second = project(&fixture, "second", &vendor);
+    heli_in(&fixture, &first, &["build", "--quiet"]);
+
+    // The only slot is another's.
+    let slots = fixture.state_dir().join("link-slots");
+    std::fs::create_dir_all(&slots).expect("create the slots");
+    let held = std::fs::File::create(slots.join("slot-0.lock")).expect("a slot");
+    held.lock().expect("hold the slot");
+
+    let mut build = fixture
+        .heli(["--cache", "off", "build", "--quiet"])
+        .current_dir(&second)
+        .env_remove("CARGO_TARGET_DIR")
+        .spawn()
+        .expect("run heli");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+    let finished = loop {
+        if let Some(status) = build.try_wait().expect("wait for heli") {
+            break Some(status);
+        }
+        if std::time::Instant::now() > deadline {
+            break None;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    };
+    drop(held);
+    let status = build.wait().expect("wait for heli");
+    assert!(finished.is_some(), "cache hits waited for a link slot");
+    assert!(status.success(), "cargo heli build: {status}");
+}
+
+/// A path of its worktree that a proc-macro compiles into a workspace's
+/// own crate leaves no `env-dep` line: the crate is still not shared, so
+/// that every worktree names its own directory.
+#[test]
+fn a_workspace_crate_a_proc_macro_compiled_a_path_into_is_not_shared() {
+    let fixture = Fixture::new("basic");
+    let store = fixture.path("store");
+    fixture.configure(&format!(
+        "[store]\npaths = ['{}']\nshared_crates = true\nshared_members = true\n",
+        store.display()
+    ));
+    let vendor = vendor(&fixture);
+    for name in ["first", "second"] {
+        let project = project(&fixture, name, &vendor);
+        write(
+            &project.join("Cargo.toml"),
+            "[workspace]\n[package]\nname='consumer'\nversion='0.1.0'\nedition='2021'\n\
+             [dependencies]\nheli-shared-dep='=1.0.0'\nhere={path='here'}\n",
+        );
+        write(
+            &project.join("here/Cargo.toml"),
+            "[package]\nname='here'\nversion='0.1.0'\nedition='2021'\n[lib]\nproc-macro=true\n",
+        );
+        write(
+            &project.join("here/src/lib.rs"),
+            "extern crate proc_macro;\n\
+             #[proc_macro]\n\
+             pub fn here(_: proc_macro::TokenStream) -> proc_macro::TokenStream {\n    \
+             format!(\"{:?}\", std::env::var(\"CARGO_MANIFEST_DIR\").unwrap()).parse().unwrap()\n}\n",
+        );
+        write(
+            &project.join("src/lib.rs"),
+            "pub fn value() -> u32 { heli_shared_dep::value() }\n\
+             pub fn directory() -> &'static str { here::here!() }\n\
+             #[test] fn names_its_own_directory() {\n    \
+             assert_eq!(\n        \
+             std::fs::canonicalize(directory()).unwrap(),\n        \
+             std::fs::canonicalize(std::env::current_dir().unwrap()).unwrap()\n    );\n}\n",
+        );
+        commit(&project);
+        heli_in(&fixture, &project, &["build", "--quiet"]);
+        heli_in(&fixture, &project, &["test", "--quiet"]);
+    }
+    assert_eq!(entries_of(&store, "consumer"), 0);
+    // What compiles no path of its worktree in is still shared.
+    assert_eq!(entries_of(&store, "here"), 1);
 }

@@ -252,6 +252,7 @@ impl Accounts {
     fn keep(&self) {
         let mut looked = BTreeSet::new();
         let mut held = BTreeSet::new();
+        let mut swept: Option<Instant> = None;
         loop {
             if self.handed_over.load(std::sync::atomic::Ordering::SeqCst) {
                 return;
@@ -268,6 +269,14 @@ impl Accounts {
             let dirs = store::survey(&self.config, &registry, &self.state_dir);
             self.released(&dirs, &mut held);
             let stores = store::stores(&self.config, &registry);
+            // Whatever the budget and the floor: what killed compilations
+            // left counts toward neither, and `status` does not show it.
+            if swept.is_none_or(|swept| swept.elapsed() >= STALE) {
+                for store in &stores {
+                    crate::crates::sweep(store);
+                }
+                swept = Some(Instant::now());
+            }
             for dir in &dirs {
                 let run_ended = ended.iter().any(|path| store::same_path(path, &dir.path));
                 let due = run_ended
