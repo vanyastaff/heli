@@ -1028,7 +1028,9 @@ impl Compilation {
             return;
         };
         remove(&program);
-        if fs::rename(&cargo_runs, &program).is_err() {
+        if crate::scripts::mark_own(&self.out_dir, self.local.is_some()).is_err()
+            || fs::rename(&cargo_runs, &program).is_err()
+        {
             return;
         }
         let stood_in = std::env::current_exe()

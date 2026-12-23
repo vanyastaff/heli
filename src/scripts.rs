@@ -59,6 +59,10 @@ pub const VAR: &str = "HELI_SHARED_SCRIPTS";
 /// The build script's own program, beside the one cargo runs.
 const PROGRAM: &str = "heli-build-script";
 
+/// Marks, beside it, the program of a script of one of the workspace's own
+/// packages.
+const OWN: &str = "heli-build-script-own";
+
 /// Marks an `OUT_DIR` heli restored, beside it.
 const RESTORED: &str = ".heli-restored";
 
@@ -91,6 +95,20 @@ pub fn enabled() -> bool {
 /// runs it from.
 pub fn program(dir: &Path) -> PathBuf {
     dir.join(format!("{PROGRAM}{}", std::env::consts::EXE_SUFFIX))
+}
+
+/// Records beside the program in `dir` whether its package is one of the
+/// workspace's own: cargo tells the script nothing of that, and heli stays
+/// in its place after the setting that shares such packages is gone.
+pub fn mark_own(dir: &Path, own: bool) -> std::io::Result<()> {
+    let marker = dir.join(OWN);
+    if own {
+        File::create(marker).map(drop)
+    } else if marker.is_file() {
+        fs::remove_file(marker)
+    } else {
+        Ok(())
+    }
 }
 
 /// The build script's own program, when this process stands in for one: it
@@ -213,6 +231,11 @@ impl Run {
         let crates = build.parent()?.parent()?.join(crates::DIR);
         let package = PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR")?);
         let local = crates::Members::of_package(&package);
+        // One of the workspace's own, and nothing says what state its
+        // sources are in: there is nothing to share its runs by.
+        if local.is_none() && program.with_file_name(OWN).is_file() {
+            return None;
+        }
         Some(Self {
             program: program.to_path_buf(),
             out,
@@ -516,7 +539,7 @@ impl Run {
         }
         meta.read.iter().find_map(|(path, digest)| {
             let path = self.placed_text(path);
-            (crates::digest_of(Path::new(&path)) != *digest)
+            (self.content(Path::new(&path)).ok().as_ref() != Some(digest))
                 .then(|| format!("the file {path} differs"))
         })
     }
@@ -692,37 +715,59 @@ impl Run {
         named
     }
 
-    /// The files `stdout` names (`rerun-if-changed`) outside the script's
-    /// package, each with its digest. An error for a directory there: what
-    /// it holds is not recorded.
+    /// The files `stdout` names (`rerun-if-changed`), each with its digest,
+    /// but for those of its own `OUT_DIR`, which are kept with the run, and
+    /// those of an immutable package.
+    ///
+    /// A package of the workspace's own is not immutable, and the tree in
+    /// the run's key holds neither what git ignores nor git's own files: so
+    /// everything it names in the workspace is recorded, a directory by all
+    /// it holds. An error for what cannot be recorded: git's own files (two
+    /// checkouts with the same files may be at other commits), a directory
+    /// that holds them, a file outside the workspace, a directory outside a
+    /// registry package.
     fn named_files(&self, stdout: &str) -> std::io::Result<Vec<(String, Option<String>)>> {
+        let refused = |why: &str| Err(std::io::Error::other(why.to_owned()));
+        let out = resolved(&self.out);
+        let root = self
+            .local
+            .as_ref()
+            .map(|local| resolved(Path::new(&local.root)));
         let mut named = Vec::new();
         for path in directives(stdout, "rerun-if-changed") {
             // cargo runs a build script in its package's directory.
             let path = resolved(&self.package.join(path));
-            if path.starts_with(&self.package) {
+            if path.starts_with(&out) {
                 continue;
             }
-            if let Some(local) = &self.local {
-                // The run's key holds the state of everything in the
-                // workspace; a file elsewhere (git's own, by which a script
-                // tells the commit) is this worktree's alone.
-                if path.starts_with(&local.root) {
-                    continue;
+            match &root {
+                None if path.starts_with(&self.package) => continue,
+                None => {
+                    if path.is_dir() {
+                        return refused("the build script watches a directory outside its package");
+                    }
                 }
-                if !path.starts_with(&self.build) {
-                    return Err(std::io::Error::other(
-                        "the build script of a workspace's package watches a file outside the workspace",
-                    ));
+                Some(root) => {
+                    let inside = path.starts_with(root);
+                    if !inside && !path.starts_with(&self.build) {
+                        return refused(
+                            "the build script of a workspace's package watches a file outside the workspace",
+                        );
+                    }
+                    if path.components().any(|part| part.as_os_str() == ".git")
+                        || path.join(".git").exists()
+                    {
+                        return refused("the build script watches git's own files");
+                    }
+                    if !inside && path.is_dir() {
+                        return refused(
+                            "the build script watches a directory outside the workspace",
+                        );
+                    }
                 }
-            }
-            if path.is_dir() {
-                return Err(std::io::Error::other(
-                    "the build script watches a directory outside its package",
-                ));
             }
             let spelled = self.placeheld_text(&path.to_string_lossy());
-            named.push((spelled, crates::digest_of(&path)));
+            named.push((spelled, self.content(&path)?));
         }
         named.sort();
         named.dedup();
@@ -1158,6 +1203,61 @@ mod tests {
         run.keep("0123abcd", b"", b"").expect("kept again");
         assert_eq!(run.hit("0123abcd"), Ok(()));
         assert!(entry.join("out").join("a.h").is_file());
+    }
+
+    /// What a script watches in its own `OUT_DIR` is kept with it, and is
+    /// not there before the run is replayed: it is not one to check.
+    #[test]
+    fn a_watched_file_of_its_own_out_dir_is_not_checked() {
+        let dir = crate::test_tmp::tempdir();
+        let run = run_in(&dir.path().join("store").join("c2").join("bc1f29c69ee791"));
+        fs::create_dir_all(&run.out).unwrap();
+        fs::write(run.out.join("made.txt"), "x").unwrap();
+        let printed = format!(
+            "cargo:rerun-if-changed={}\n",
+            run.out.join("made.txt").display()
+        );
+        assert_eq!(run.named_files(&printed).expect("named"), []);
+    }
+
+    /// A workspace package's script: the tree in its key holds no ignored
+    /// file and nothing of git's, so what it watches is recorded and
+    /// checked, and git's own files are not kept.
+    #[test]
+    fn what_a_workspace_script_watches_is_recorded_and_checked() {
+        let dir = crate::test_tmp::tempdir();
+        let root = dir.path().join("workspace");
+        let mut run = run_in(&dir.path().join("store").join("c2").join("bc1f29c69ee791"));
+        run.package = root.join("member");
+        run.local = Some(crates::Members {
+            root: root.clone().into_os_string(),
+            tree: "tree".to_owned(),
+        });
+        fs::create_dir_all(run.package.join("proto")).unwrap();
+        fs::create_dir_all(root.join(".git")).unwrap();
+        fs::write(root.join(".git").join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        fs::write(run.package.join(".env"), "A=1").unwrap();
+        fs::write(run.package.join("proto").join("a.proto"), "a").unwrap();
+        let watching = |path: &str| format!("cargo:rerun-if-changed={path}\n");
+        let record = |run: &Run, path: &str| Meta {
+            schema: SCHEMA,
+            crate_name: String::new(),
+            env: Vec::new(),
+            read: run.named_files(&watching(path)).expect("named"),
+            rewritten: Vec::new(),
+            files: Vec::new(),
+        };
+
+        for (path, changed) in [(".env", ".env"), ("proto", "proto/b.proto")] {
+            let meta = record(&run, path);
+            assert_eq!(meta.read.len(), 1, "{path}: {:?}", meta.read);
+            assert_eq!(run.changed(&meta), None, "{path}");
+            fs::write(run.package.join(changed), "other").unwrap();
+            assert!(run.changed(&meta).is_some(), "{path} changed unseen");
+        }
+        for path in ["../.git/HEAD", "..", "../.git"] {
+            assert!(run.named_files(&watching(path)).is_err(), "{path} was kept");
+        }
     }
 
     #[test]

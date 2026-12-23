@@ -821,6 +821,55 @@ fn a_workspace_crates_build_script_runs_once_for_worktrees_with_the_same_sources
     }
 }
 
+/// A file git ignores is in no tree digest: a workspace package's script
+/// that watches one is replayed only where it holds the same.
+#[test]
+fn a_workspace_script_runs_again_where_an_ignored_file_it_watches_differs() {
+    let fixture = Fixture::new("basic");
+    let store = fixture.path("store");
+    fixture.configure(&format!(
+        "[store]\npaths = ['{}']\nshared_crates = true\nshared_scripts = true\n\
+         shared_members = true\n",
+        store.display()
+    ));
+    let vendor = vendor(&fixture);
+    let script = "fn main() {\n    \
+        let out = std::env::var(\"OUT_DIR\").unwrap();\n    \
+        let text = std::fs::read_to_string(\".env\").unwrap();\n    \
+        std::fs::write(format!(\"{out}/env.txt\"), text).unwrap();\n    \
+        println!(\"cargo::rerun-if-changed=.env\");\n}\n";
+    for (name, env) in [("first", "one"), ("second", "two")] {
+        let project = project(&fixture, name, &vendor);
+        write(&project.join(".gitignore"), "target/\n.env\n");
+        write(&project.join(".env"), env);
+        write(&project.join("build.rs"), script);
+        heli_in(&fixture, &project, &["build", "--quiet"]);
+    }
+    let mut seen: Vec<String> = artifacts(&store, "env", ".txt")
+        .iter()
+        .map(|path| std::fs::read_to_string(path).expect("env.txt"))
+        .collect();
+    seen.sort();
+    assert_eq!(seen, ["one", "two"]);
+
+    // The setting goes, and heli stays in the script's place: the script is
+    // still one of the workspace's, whose package is not immutable.
+    fixture.configure(&format!(
+        "[store]\npaths = ['{}']\nshared_crates = true\nshared_scripts = true\n",
+        store.display()
+    ));
+    let first = fixture.path("first");
+    for env in ["three", "four"] {
+        write(&first.join(".env"), env);
+        heli_in(&fixture, &first, &["build", "--quiet"]);
+    }
+    let seen: Vec<String> = artifacts(&store, "env", ".txt")
+        .iter()
+        .map(|path| std::fs::read_to_string(path).expect("env.txt"))
+        .collect();
+    assert!(seen.contains(&"four".to_owned()), "stale: {seen:?}");
+}
+
 /// A workspace's own crate that compiles its directory in is another
 /// crate in every worktree: it is never shared.
 #[test]

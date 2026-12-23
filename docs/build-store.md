@@ -924,7 +924,8 @@ everything it gives a build script (`src/scripts.rs`):
   run as an entry of `<store>/.crates/`: what it printed, a copy of its
   `OUT_DIR`, the value of each variable it named
   (`rerun-if-env-changed`), and the digest of each file it named
-  (`rerun-if-changed`) outside its package. A lock per key makes a second
+  (`rerun-if-changed`) outside its package and its `OUT_DIR` (what it
+  watches there is kept with the run). A lock per key makes a second
   run of the same script wait for the first, and use it.
 - **A hit** is a kept run whose variables and files are as recorded: heli
   empties `OUT_DIR`, copies the kept one into it, and prints what the
@@ -1028,10 +1029,14 @@ sources being mutable asks for:
   and replayed ([shared build scripts](#shared-build-scripts)) for
   worktrees with the same sources. A script that generates code in an
   order of its own (a hash map's) writes a different `OUT_DIR` in every
-  worktree, and without this every crate above it is compiled again. A
-  run is not kept when the script watches a file outside the workspace:
-  git's own files, by which a script tells the commit, are each
-  worktree's.
+  worktree, and without this every crate above it is compiled again.
+  Everything such a script watches in the workspace is recorded and
+  checked, in its own package too, a directory by all it holds: the tree
+  in the key leaves out what git ignores. A run is not kept when the script
+  watches a file outside the workspace, git's own files (anything under
+  `.git`, or a directory that holds `.git`: by them a script tells the
+  commit, and two checkouts with the same files may be at others), or a
+  link or more than 1 GiB.
 - **Only the run's workspace.** The compiler's wrapper shares a local
   crate only when cargo runs it in the workspace's directory the daemon
   named. A cargo a test starts for another project compiles there as it
