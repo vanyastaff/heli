@@ -210,7 +210,8 @@ worktree can leave files behind), or, outside a repository, its
 `Cargo.toml`; an **orphan** once the worktree is gone; and **unknown**
 without a manifest, as a home an older heli published is until a run
 selects it again: nothing heli knows selects it. `status` and `gc` list
-homes as `home`, and they count toward the budget.
+homes as `home`, and they count toward the budget, but for the `.crate`
+archives they share through `.crate-cache` ([worktree Cargo homes](#worktree-cargo-homes)).
 
 `cargo heli gc --dry-run` lists every directory, build and target, with its
 state, size, workspace and repository, and the victims an eviction pass
@@ -246,8 +247,13 @@ with a free-space floor F on each volume that holds one of them (`[store]
 floor_mb`). Neither has a default until that is settled
 ([open questions](architecture.md#open-questions)):
 without them, nothing is evicted. Over budget, heli evicts down to 85 % of
-B. Under the floor, it evicts on that volume until F is free there,
-counting what its trash still holds as free. It evicts what is cheapest to
+B. Under the floor, it evicts on that volume until F is free there, and then
+15 % of F more, the margin, counting what its trash still holds as free:
+stopping at F, the next build takes the volume under again, its runs move to
+another store ([placement](#placement)) and the next pass evicts again. The
+margin never takes a live workspace's directory whole, which costs a cold
+build: without anything cheaper, the pass stops at F. What is left (`left`)
+counts only what a volume is still under F. It evicts what is cheapest to
 regenerate first, oldest first within each tier (the ages are `[store]
 scratch_hours`, `unknown_hours`, `crate_hours`, `unit_hours`, `orphan_hours`,
 `idle_hours` and `dir_hours`).
@@ -281,7 +287,9 @@ come where they belong (6 first, 7 after 0, 8 after 7), so that the numbers `gc`
    directory links, unused for N h`.
 1. `incremental/<unit>` directories untouched for 24 h, oldest first across
    the store. Each unit ever built leaves one; in the example they make up
-   114 GB of one worktree.
+   114 GB of one worktree. A younger unit keeps every `s-*` session
+   directory in it: rustc drops the ones it will not reuse, those of
+   interrupted builds included, at the unit's next successful build.
 2. Orphans that no new worktree claimed within 24 h ([recycling](#recycling)), longest
    unclaimed first; and the isolated Cargo homes ([accounting](#accounting)) of
    removed worktrees unclaimed that long, and of no known worktree idle
@@ -318,8 +326,8 @@ that volume, whatever their age: first what no live workspace will miss
 (scratch copies, build directories of no known workspace, orphans whatever
 `orphan_hours`), longest unused first; then the live directories' units,
 `incremental/` and tool caches; last the live directories whole, longest
-idle first, until F is free. Such a victim serves the floor only, never
-the budget; `gc` marks it `floor` in its JSON, its reason ends with
+idle first, until F is free: the margin takes none of them whole. Such a
+victim serves the floor only, never the budget; `gc` marks it `floor` in its JSON, its reason ends with
 `<volume> under its floor`, and so does the event log's `evict` event
 (#132, #134).
 
@@ -673,7 +681,10 @@ worktree git cannot stage gets no recycled directory.
   link the donor's code. heli tries the next orphan, and else the worktree
   builds cold. The cost of the `OUT_DIR` invalidations is to be measured.
 - **Precise.** The donor has a *source-state record*: the raw content's
-  SHA-256 digest, Git blob id, size and mtime of every tracked or untracked file.
+  BLAKE3 digest, Git blob id, size and mtime of every tracked or untracked
+  file. The record names its digest algorithm: one with another, or with
+  none (an earlier heli's), is not used, and the note of the recycling
+  (or of why nothing was recycled) says so.
   - **File times and the clock.** A file's mtime can be earlier than the
     moment, by the clock heli reads, at which it was written: the kernel
     dates a write by a coarse clock, up to a tick (some milliseconds)
@@ -743,7 +754,7 @@ worktree git cannot stage gets no recycled directory.
     and precise mode becomes unnecessary. The path scan does not.
 
   The record is `.heli/sources` in the build directory, JSON, replaced
-  whole: `{"taken_at":…,"files":{"<path>":{"blob":…,"content":…,"size":…,"mtime":…}}}`,
+  whole: `{"hash":"blake3","taken_at":…,"files":{"<path>":{"blob":…,"content":…,"size":…,"mtime":…}}}`,
   each path from the top of the worktree as git writes it, times in
   nanoseconds since 1970. `taken_at` is read before anything else, so a
   build that starts meanwhile makes the record stale, its files dated at
@@ -787,20 +798,51 @@ when all of these hold, and otherwise runs rustc unchanged:
   package's name is two hex digits (`cc`); the build directory is the
   outer one.
 
-Its key is a SHA-256 of what decides the output: `rustc -vV`, the
+Its key is a BLAKE3 digest of what decides the output: `rustc -vV`, the
 arguments with the build directory replaced by a placeholder, the digest
 of every `--extern` file, cargo's `CARGO_PKG_*`, `CARGO_MANIFEST_*` and
 `CARGO_CRATE_NAME` variables, the variables the package's build script set
-for the compiler, and the digests of the files in its `OUT_DIR`. The
-metadata hash cargo puts in each file name is the same in every worktree
+for the compiler, the digests of the files in its `OUT_DIR`, and the
+digests of its static native libraries (`-l static=`), from the `-L`
+directories: rustc bundles them into the `.rlib` without naming them in
+the dep-info, and a library found in none of those directories leaves the
+compilation unshared.
+
+Only the compilation whose `-l static=` names a library keys it, so two
+cases are **not covered**, and a library changed in place there can be
+served stale:
+
+- a library linked only by a `#[link(kind = "static")]` attribute, with no
+  `-l`;
+- a static archive the linker takes at the final link, because rustc did not
+  bundle it into an `.rlib` (`static:-bundle`, or a `-l` with no kind where
+  only an archive is found): what links it (a binary, test harness,
+  proc-macro or build script's program) is keyed by the `.rlib`, which is
+  the same whatever the archive holds.
+
+The metadata hash cargo puts in each file name is the same in every worktree
 for the same crate, version, features and profile, so the names match.
 
-The store keeps an entry per key in `<store>/.crates/<2 hex>/<key>`: the
-output files, `meta.json` (the files, the dep-info, rustc's JSON messages,
+The store keeps its entries in `<store>/.crates/<2 hex>/<hex>`, each named
+for its key and its record, and never changed once published: what a
+compilation reads beyond its key (a variable it takes with `option_env!`, a
+file outside its package) may differ between build directories, and each
+such compilation keeps an entry of its own, listed in
+`.crates/.variants/<key>`. A hit takes the newest of them that holds. A
+reader therefore links what it checked, whatever is published meanwhile;
+only an entry whose files are not whole is moved aside and replaced. An
+entry has the output files, `meta.json` (the files, the dep-info, rustc's JSON messages,
 and the environment variables and files the compilation read, from the
 dep-info's `env-dep` lines) and `used`, touched on each use.
 
-- **Hit**: the wrapper checks the recorded variables and files, hardlinks
+What an entry records names no build directory: the dep-info and the
+messages hold a placeholder for it, one for each spelling a compiler writes
+(as it is, with each `\` doubled as JSON has it, and with each space
+escaped as a dep-info rule has it), and a hit puts its own directory back
+in that spelling.
+
+- **Hit**: for each of the key's entries, newest first, the wrapper checks
+  the recorded variables and files, hardlinks
   the files into `--out-dir`, writes the dep-info with the build directory
   filled in, and replays rustc's messages, so cargo sees what it would
   have seen. Linked files keep the entry's mtime; when a dependency in this
@@ -822,9 +864,33 @@ dep-info's `env-dep` lines) and `used`, touched on each use.
   announces it, so pipelined dependents start on the `.rmeta` as they
   would. Then the staging directory becomes the entry.
 
+`<store>/.crates/log` has a line for what the wrapper did with each
+compilation it shares: `hit`; `miss`, with why the newest entry of its key
+did not serve; `copy`, where a file could not be hard-linked (another
+volume, NTFS's limit of 1023 links); `unshared` and `unpublished`, with
+why. A build script's runs have `script-hit`, `script-miss` and, when a run
+is not kept, `script-unkept` or `script-unshared`, each with why ([shared
+build scripts](#shared-build-scripts)). It is set aside as `log.1` at 4 MiB. `status` does not summarise it
+yet.
+
+When rustc, run through the wrapper, fails on a damaged crate file (E0786,
+or "only metadata stub"), the wrapper adds each `--extern` file's size and
+link count to its stderr, to tell what was wrong with it before the next
+build writes it anew (#147). Without the wrapper (`shared_crates` and
+`link_slots` both unset) heli does not see the compiler.
+
 Anything the wrapper cannot do (no hardlinks across volumes, an entry gone
 mid-use) falls back to copying or to rustc itself: sharing can make a
 build faster and never fail it.
+
+An entry is made in `.crates/.staging`, in a directory whose lock the
+compiler's wrapper holds. A killed compilation (`cancel`, `stop --now`)
+leaves it behind: `gc`, and the daemon, hourly and as it evicts, whatever
+the budget and the floor, delete the staging
+directories no process holds, along with entries that have no record,
+the lists of keys that have no entry left, and the key locks, a day old,
+of keys that have no list. Those bytes are not part of the
+budget: nothing but a live compilation keeps them.
 
 Accounting counts an entry's files once, in `.crates/`, by link count:
 `status` shows what no build directory links (`crates` in the `disk`
@@ -834,6 +900,19 @@ and [eviction](#eviction) takes it by tier 8. An entry of a check is
 linked only by the build directory that compiled it, and by none once
 that directory is gone: the others hold copies, so it saves their time,
 not their disk.
+
+### Link slots
+
+`[pool] link_slots = <n>` lets at most `n` heavy links (a binary, test
+harness, dylib, cdylib or proc-macro) run at once on the host: the linkers
+that ignore the jobserver use every core and much memory each. heli applies
+it from the same `RUSTC_WRAPPER`, so it needs no `shared_crates`, and so it
+is **not applied where another wrapper is configured** (sccache): each run
+says so, and `doctor` does. A slot is a lock file in
+`<state>/link-slots`, held only while the compiler runs: a shared crate
+taken from the store needs none, and a wait for another's compilation of it
+holds none. A compiler that waits more than 5 seconds says who holds the
+slots, on stderr; `status` does not show them.
 
 ## Shared build scripts
 
@@ -851,7 +930,7 @@ dated as the program is: cargo compares that file's time with the script's
 dependencies and with the script's run. cargo then runs heli with
 everything it gives a build script (`src/scripts.rs`):
 
-- **The key** is a digest of the program, its arguments, and what cargo
+- **The key** is a BLAKE3 digest of the program, its arguments, and what cargo
   tells a build script: `TARGET`, `HOST`, `PROFILE`, `OPT_LEVEL`, `DEBUG`,
   `RUSTC`, `RUSTDOC`, `RUSTC_LINKER`, `RUSTC_WORKSPACE_WRAPPER`, `CARGO`,
   `CARGO_ENCODED_RUSTFLAGS`, and every `CARGO_FEATURE_*`, `CARGO_CFG_*`,
@@ -859,16 +938,24 @@ everything it gives a build script (`src/scripts.rs`):
   directory's path replaced by a placeholder. `OUT_DIR`, `NUM_JOBS`, the
   jobserver and `CARGO_TRIM_PATHS_*` are not part of it: they differ from
   one build directory to the next without changing what the script makes.
+  A `DEP_*` value that names something in the build directory (the headers
+  or libraries a dependency's script generated) adds the content there,
+  text files with the same placeholders: the value is the same whatever the
+  dependency wrote. What holds a link, or more than 1 GiB, or a value
+  whose paths heli cannot find, leaves the run unshared.
 - **A miss** runs the program, passes on what it prints, and keeps the
   run as an entry of `<store>/.crates/`: what it printed, a copy of its
   `OUT_DIR`, the value of each variable it named
   (`rerun-if-env-changed`), and the digest of each file it named
-  (`rerun-if-changed`) outside its package. A lock per key makes a second
+  (`rerun-if-changed`) outside its package and its `OUT_DIR` (what it
+  watches there is kept with the run). A lock per key makes a second
   run of the same script wait for the first, and use it.
 - **A hit** is a kept run whose variables and files are as recorded: heli
   empties `OUT_DIR`, copies the kept one into it, and prints what the
   program printed. Several runs of one key are kept side by side, one for
-  each set of values the script named.
+  each set of values the script named. A kept run records each of its
+  files with its length: one that lost a file is not replayed, and the next
+  run of the script takes its place.
 
 `OUT_DIR` is in what a script prints (`rustc-link-search`) and often in
 what it writes, and it is not at the same place below every build
@@ -941,14 +1028,33 @@ sources being mutable asks for:
   which files a crate reads, but a proc-macro reads what it likes without
   telling anyone, anywhere in the workspace: nothing less than the same
   sources everywhere makes two compilations the same.
+- **Only committed sources make entries.** A run whose worktree (or a
+  path dependency's) holds a change that is not committed, `Cargo.lock`
+  aside, takes entries and makes none: a worktree being edited has sources
+  of its own, and each edit would leave an entry nothing takes. Two
+  worktrees with the same uncommitted edit compile it each.
+- **Nothing is published once the sources changed.** The key says how the
+  sources were when the run was keyed; a crate compiles later, and what a
+  proc-macro or a build script reads without telling is as it is then. So
+  the daemon notes the path, size and time of every file
+  (`HELI_SHARED_STAMP`), and before it publishes a crate or keeps a script's
+  run the wrapper lists them again: where one differs, the result stays in
+  its build directory. A file a build script writes into the sources counts
+  as a change.
 - **Every file the compiler read**, by its dep-info, is recorded with its
-  digest, in the package too, and checked on a hit: a file changed
-  between the moment the run was keyed and the moment the crate was
-  compiled makes an entry no other worktree's sources match.
+  digest, in the package too, and checked on a hit.
 - **A crate that compiles a path of its worktree in is not shared.** Its
   dep-info says so (`# env-dep:CARGO_MANIFEST_DIR=...`): the files its
   tests read are another worktree's. `CARGO_MANIFEST_DIR` is not part of
-  the key for that reason.
+  the key for that reason. A proc-macro that reads the variable as it runs
+  and writes the path as a literal leaves no such line, so what rustc wrote
+  is searched for the workspace's directory too, and not published when it
+  is there (the linker's `.pdb` and `.exp` are not searched: it records
+  there where it ran).
+- **Paths rustc records of its own accord** (debug information, `file!`)
+  are written relative: the wrapper gives rustc
+  `--remap-path-prefix=<workspace>=.`, so that a backtrace or a debugger in
+  one worktree does not lead into another's.
 - **Incremental compilations are shared**, since cargo compiles every
   local crate so. A hit compiles nothing and leaves no incremental cache;
   the first change compiles the crate whole.
@@ -957,17 +1063,22 @@ sources being mutable asks for:
   and replayed ([shared build scripts](#shared-build-scripts)) for
   worktrees with the same sources. A script that generates code in an
   order of its own (a hash map's) writes a different `OUT_DIR` in every
-  worktree, and without this every crate above it is compiled again. A
-  run is not kept when the script watches a file outside the workspace:
-  git's own files, by which a script tells the commit, are each
-  worktree's.
+  worktree, and without this every crate above it is compiled again.
+  Everything such a script watches in the workspace is recorded and
+  checked, in its own package too, a directory by all it holds: the tree
+  in the key leaves out what git ignores. A run is not kept when the script
+  watches a file outside the workspace, git's own files (anything under
+  `.git`, or a directory that holds `.git`: by them a script tells the
+  commit, and two checkouts with the same files may be at others), or a
+  link or more than 1 GiB.
 - **Only the run's workspace.** The compiler's wrapper shares a local
   crate only when cargo runs it in the workspace's directory the daemon
   named. A cargo a test starts for another project compiles there as it
   would without heli.
 
 After the first change in a worktree its sources are its own, and its
-crates are compiled there, as cargo decides: what was linked stays fresh
+crates are compiled there, and published once the change is committed, as
+cargo decides: what was linked stays fresh
 until its own sources or dependencies change. The gain is the first build
 of a worktree, and any build of a worktree that is where another was.
 
@@ -981,8 +1092,9 @@ against 0.1 s inside heli. Where nothing scans new files the same hits
 cost what heli spends on them.
 
 What the same sources do not cover: a file git ignores that a proc-macro
-or a build script reads (an `.env`), a path a proc-macro compiles in from
-its own environment, and what a build script asks git without watching a
+reads, or a build script reads without naming it (an `.env`), a path a proc-macro compiles in from
+its own environment in a form the search does not know (compressed, hashed,
+or another spelling of the directory), and what a build script asks git without watching a
 file: two worktrees with the same files may be on different commits. A run heli cannot key (outside a git repository, or with
 `exec`) shares no local crate.
 
@@ -1176,8 +1288,15 @@ links in `<state>/h/.crate-cache/` (#131): when a new isolated home is
 staged, heli harvests `.crate` files from existing non-busy homes of that
 original home and hard-links them into the staged home's `registry/cache/`
 before atomic publication, keeping `registry/src`, `registry/index`, `git/`
-and Cargo's package-cache locks private to each worktree. Eviction prunes
-cached `.crate` files that no home links anymore after `crate_hours` (24 h).
+and Cargo's package-cache locks private to each worktree. Only an archive
+its home has unpacked (`registry/src/<registry>/<crate>/.cargo-ok`) is
+harvested, so a download cut short is not passed on; a bad archive cached
+by heli 0.0.11 or earlier is cleared by deleting `.crate-cache`. A shared archive
+(a `.crate` with more than one link) counts in no home's size, since
+retiring a home frees none of it; the archives are therefore outside B.
+Eviction prunes a cached `.crate` file once no home has linked it for
+`crate_hours` (24 h): each pass notes the archives a home still links in an
+empty `<name>.linked` beside them, before it retires any home.
 
 Acceptance must exercise the public CLI with two actual Git worktrees and
 a localhost registry: delay A's real download and observe B's build-script

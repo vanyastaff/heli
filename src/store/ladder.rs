@@ -6,7 +6,9 @@
 //! directory together take more than B), heli evicts until they take at
 //! most 85 % of B. Under the floor (a volume holding a store or a
 //! registered `target/` directory has less than F free, counting what its
-//! trash still holds as free), it evicts on that volume until F is free.
+//! trash still holds as free), it evicts on that volume until F is free, and
+//! then 15 % of F more, the margin: stopping at F, the next build takes it
+//! under again. The margin never takes a live workspace's directory whole.
 //! Without a budget or a floor, nothing is evicted.
 //!
 //! **What, in this order** (a tier's ages are configurable, `[store]`):
@@ -37,6 +39,10 @@
 //!    (`dir_hours`, 168), longest idle first, and the isolated Cargo homes
 //!    of live worktrees idle that long.
 //!
+//! An active unit is left as it is: rustc drops the sessions it will not
+//! reuse, interrupted ones included, at the unit's next successful build,
+//! and only it knows which one that is.
+//!
 //! A victim inside one taken before only counts the bytes left in it; one
 //! inside a victim taken before is not one.
 //!
@@ -57,9 +63,9 @@
 //! spent, [`urgent`] takes, on that volume only, what no live workspace
 //! will miss (scratch copies, build directories of no known workspace, and
 //! orphans whatever `orphan_hours`), longest unused first; then the live
-//! directories' units, `incremental/` and tool caches; and last the live
-//! directories whole, longest idle first. Such a victim serves the floor,
-//! never the budget ([`Victim::floor`], #134).
+//! directories' units, `incremental/` and tool caches; and last, up to F
+//! and not the margin, the live directories whole, longest idle first. Such
+//! a victim serves the floor, never the budget ([`Victim::floor`], #134).
 //!
 //! **Ages.** A unit is untouched since its newest file was written (a
 //! directory without files: since it was). A directory is idle since its
@@ -146,6 +152,12 @@ impl Policy {
     pub fn target(budget: u64) -> u64 {
         budget / 100 * 85 + budget % 100 * 85 / 100
     }
+
+    /// What eviction frees past a floor once a volume is under it: 15 % of
+    /// the floor, as it goes 15 % below the budget.
+    pub fn margin(floor: u64) -> u64 {
+        floor / 100 * 15 + floor % 100 * 15 / 100
+    }
 }
 
 #[cfg(test)]
@@ -226,14 +238,15 @@ impl Measure {
 }
 
 /// The files under `path` (or `path` itself, a file), never through a link:
-/// a link counts nothing.
+/// a link counts nothing. Neither do the bytes of a `.crate` archive homes
+/// share ([`super::home::shared_archive`]).
 pub fn measure(path: &Path) -> Measure {
     let Ok(metadata) = std::fs::symlink_metadata(path) else {
         return Measure::default();
     };
     if metadata.is_file() {
         return Measure {
-            bytes: metadata.len(),
+            bytes: freed_by_deleting(path, &metadata),
             newest: modified(&metadata),
         };
     }
@@ -256,7 +269,7 @@ pub fn measure(path: &Path) -> Measure {
                 && let Ok(metadata) = entry.metadata()
             {
                 total.add(Measure {
-                    bytes: metadata.len(),
+                    bytes: freed_by_deleting(&entry.path(), &metadata),
                     newest: modified(&metadata),
                 });
             }
@@ -266,6 +279,14 @@ pub fn measure(path: &Path) -> Measure {
         total.newest = modified(&metadata);
     }
     total
+}
+
+fn freed_by_deleting(path: &Path, metadata: &std::fs::Metadata) -> u64 {
+    if super::home::shared_archive(path) {
+        0
+    } else {
+        metadata.len()
+    }
 }
 
 fn modified(metadata: &std::fs::Metadata) -> Option<u64> {
@@ -514,22 +535,6 @@ fn collect(
                             untouched,
                             format!("incremental unit untouched for {}", hours(untouched)),
                         );
-                    } else {
-                        // Inside an active unit, rustc/cargo only uses the
-                        // newest `s-*` session directory; older sessions
-                        // left by interrupted builds are dead weight.
-                        for (path, bytes, age) in stale_incremental_sessions(&entry.path(), now) {
-                            victim(
-                                Tier::Unit,
-                                path,
-                                bytes,
-                                age,
-                                format!(
-                                    "superseded incremental session untouched for {}",
-                                    hours(age)
-                                ),
-                            );
-                        }
                     }
                 }
                 if idle >= policy.idle_age {
@@ -633,7 +638,12 @@ pub struct Goals {
     /// rungs and the other directories' do, and the floors are served as
     /// ever (#122).
     pub budget_unmet: bool,
+    /// Each volume under its floor, and how far under it is.
     pub floors: Vec<(PathBuf, u64)>,
+    /// What to free on such a volume past its floor ([`Policy::margin`]).
+    /// Only [`plan`] looks for it, and takes no live directory whole for it;
+    /// short of it alone, a goal is not unmet.
+    pub margin: u64,
 }
 
 impl Goals {
@@ -646,12 +656,19 @@ impl Goals {
 /// are met: each frees what it holds beyond the victims inside it taken
 /// before, and is taken only if it serves a goal not yet met (for an
 /// unmet budget, a live directory whole does not; one chosen under the
-/// floor serves its floor only). What the victims do not free is left in
-/// `goals`.
+/// floor serves its floor only). A volume under its floor is then freed by
+/// [`Goals::margin`] more, but not by a live directory whole. What the
+/// victims do not free of the goals is left in `goals`.
 pub fn plan(candidates: Vec<Victim>, dirs: &[Surveyed], goals: &mut Goals) -> Vec<Victim> {
     let mut planned: Vec<Victim> = Vec::new();
+    // What is still to free past each floor of `goals`, in their order.
+    let mut past: Vec<u64> = goals
+        .floors
+        .iter()
+        .map(|(_, need)| if *need > 0 { goals.margin } else { 0 })
+        .collect();
     for mut victim in candidates {
-        if !goals.any() {
+        if !goals.any() && past.iter().all(|past| *past == 0) {
             break;
         }
         if planned
@@ -672,17 +689,20 @@ pub fn plan(candidates: Vec<Victim>, dirs: &[Surveyed], goals: &mut Goals) -> Ve
         let volume = dirs[victim.dir].volume.as_deref();
         let floor = goals
             .floors
-            .iter_mut()
-            .find(|(root, need)| *need > 0 && Some(root.as_path()) == volume);
-        let serves_floor = floor.is_some();
-        let kept_whole = goals.budget_unmet
-            && victim.tier == Tier::BuildDir
-            && dirs[victim.dir].state == State::Live;
+            .iter()
+            .position(|(root, _)| Some(root.as_path()) == volume);
+        let live_whole = victim.tier == Tier::BuildDir && dirs[victim.dir].state == State::Live;
+        let serves_floor =
+            floor.is_some_and(|at| goals.floors[at].1 > 0 || (past[at] > 0 && !live_whole));
+        let kept_whole = goals.budget_unmet && live_whole;
         let serves_budget = goals.budget > 0 && !kept_whole && !victim.floor;
         if !serves_budget && !serves_floor {
             continue;
         }
-        if let Some((_, need)) = floor {
+        // Whatever it was taken for, it frees its volume.
+        if let Some(at) = floor {
+            let need = &mut goals.floors[at].1;
+            past[at] = past[at].saturating_sub(victim.bytes.saturating_sub(*need));
             *need = need.saturating_sub(victim.bytes);
         }
         goals.budget = goals.budget.saturating_sub(victim.bytes);
@@ -691,67 +711,73 @@ pub fn plan(candidates: Vec<Victim>, dirs: &[Surveyed], goals: &mut Goals) -> Ve
     planned
 }
 
-/// Superseded `s-*` session directories inside an active incremental `unit`
-/// directory: every `s-*` subdirectory except the newest one (by newest file
-/// mtime, breaking ties by name). Returns `(path, bytes, age_secs)` for each
-/// older session.
-fn stale_incremental_sessions(unit: &Path, now: u64) -> Vec<(PathBuf, u64, u64)> {
-    let Ok(entries) = std::fs::read_dir(unit) else {
-        return Vec::new();
-    };
-    let mut sessions: Vec<(PathBuf, u64, u64)> = entries
-        .filter_map(Result::ok)
-        .filter(|entry| {
-            entry.file_type().is_ok_and(|kind| kind.is_dir())
-                && entry
-                    .file_name()
-                    .to_str()
-                    .is_some_and(|name| name.starts_with("s-"))
-        })
-        .map(|entry| {
-            let path = entry.path();
-            let stats = measure(&path);
-            (path, stats.bytes, stats.newest.unwrap_or(0))
-        })
-        .collect();
-    if sessions.len() < 2 {
-        return Vec::new();
-    }
-    // Keep the single newest session; older ones are superseded.
-    sessions.sort_by(|a, b| (a.2, &a.0).cmp(&(b.2, &b.0)));
-    sessions.pop();
-    sessions
-        .into_iter()
-        .map(|(path, bytes, newest)| (path, bytes, now.saturating_sub(newest)))
-        .collect()
-}
-
 #[cfg(test)]
 mod session_tests {
     use super::*;
 
+    /// rustc reuses only a finalized session: an interrupted build's newer
+    /// `-working` directory must not make heli trash the one it needs. rustc
+    /// collects both itself at the unit's next build.
     #[test]
-    fn stale_incremental_sessions_keeps_only_the_newest_session() {
-        let dir = crate::test_tmp::tempdir();
-        let old = dir.path().join("s-1000-aaa");
-        let mid = dir.path().join("s-2000-bbb");
-        let newest = dir.path().join("s-3000-ccc");
-        for (path, content) in [(&old, "old-bytes"), (&mid, "mid"), (&newest, "fresh")] {
-            std::fs::create_dir_all(path).unwrap();
-            std::fs::write(path.join("dep-graph.bin"), content).unwrap();
-        }
-        // Set distinct mtimes so ordering is deterministic.
-        let base = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
-        for (path, offset) in [(&old, 10), (&mid, 20), (&newest, 30)] {
+    fn an_active_unit_loses_no_session_directory() {
+        let temp = crate::test_tmp::tempdir();
+        let build = temp.path().join("build");
+        let unit = build.join("debug").join("incremental").join("unit-0123");
+        let now = 1_700_000_100;
+        for (session, written) in [
+            ("s-hpcdpdj5p4-1yfa6fk-c6z6a1snl2a9t75bc9heih0l5", now - 60),
+            ("s-hpcdpktgxp-1uwi1qn-working", now - 30),
+        ] {
+            let session = unit.join(session);
+            std::fs::create_dir_all(&session).unwrap();
+            let file = session.join("dep-graph.bin");
+            std::fs::write(&file, "graph").unwrap();
             std::fs::File::options()
                 .write(true)
-                .open(path.join("dep-graph.bin"))
+                .open(&file)
                 .unwrap()
-                .set_modified(base + std::time::Duration::from_secs(offset))
+                .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(written))
                 .unwrap();
         }
-        let stale = stale_incremental_sessions(dir.path(), 1_700_000_100);
-        let paths: Vec<PathBuf> = stale.into_iter().map(|(path, _, _)| path).collect();
-        assert_eq!(paths, vec![old, mid]);
+        let dir = Dir {
+            kind: super::super::Kind::Build,
+            path: build,
+            store: None,
+            workspace: None,
+            owner: None,
+            separation: None,
+        };
+        let surveyed = Surveyed {
+            measure: measure_root(&dir),
+            dir,
+            state: State::Live,
+            last_use: now,
+            orphaned_since: None,
+            volume: None,
+        };
+        let policy = Policy::of(&StoreConfig::default());
+        let victims = candidates(&[surveyed], &policy, &[], now);
+        assert!(victims.is_empty(), "{victims:?}");
+    }
+}
+
+#[cfg(test)]
+mod shared_archive_tests {
+    use super::*;
+
+    /// A `.crate` archive homes hard-link from the shared cache takes its
+    /// bytes once, and retiring one of them frees none of it.
+    #[test]
+    fn an_archive_linked_elsewhere_is_not_a_homes_to_free() {
+        let temp = crate::test_tmp::tempdir();
+        let home = temp.path().join("home");
+        let registry = home.join("registry").join("cache").join("index");
+        std::fs::create_dir_all(&registry).unwrap();
+        let shared = temp.path().join("shared.crate");
+        std::fs::write(&shared, [0_u8; 1000]).unwrap();
+        std::fs::hard_link(&shared, registry.join("shared-1.0.0.crate")).unwrap();
+        std::fs::write(registry.join("own-1.0.0.crate"), [0_u8; 10]).unwrap();
+        assert_eq!(measure(&home).bytes, 10);
+        assert_eq!(super::super::sizes::scan(&home, &[]).total(), 10);
     }
 }

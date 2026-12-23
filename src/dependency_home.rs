@@ -5,6 +5,7 @@
 //! configuration at home precedence and preserve its relative-path origin.
 //! Generated homes are published once, never rewritten under another run.
 
+use std::collections::HashSet;
 use std::fs::{self, File};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -372,6 +373,11 @@ fn publish_context(
 /// Hard-links downloaded `.crate` archives from existing non-busy isolated
 /// homes of `original` into `<home_base>/.crate-cache/<hash>/` (#131).
 /// Never modifies or removes anything in an existing home; best-effort.
+///
+/// Only an archive its home has unpacked is shared. cargo takes any
+/// non-empty file for a finished download, so one cut short (a killed cargo,
+/// a full disk) would fail every home seeded with it; unpacking it fails,
+/// and so never leaves the `.cargo-ok` looked for here.
 fn harvest_crate_cache(home_base: &Path, original: &Path) {
     let cache = crate::store::home::crate_cache(home_base, original);
     for other in crate::store::home::find_in(home_base) {
@@ -396,6 +402,17 @@ fn harvest_crate_cache(home_base: &Path, original: &Path) {
                 continue;
             };
             let dst_dir = cache.join(registry.file_name());
+            let unpacked = other
+                .join("registry")
+                .join("src")
+                .join(registry.file_name());
+            // Read once: on a host of many homes, most are cached already.
+            let cached: HashSet<_> = fs::read_dir(&dst_dir)
+                .into_iter()
+                .flatten()
+                .filter_map(Result::ok)
+                .map(|entry| entry.file_name())
+                .collect();
             for file in files.filter_map(Result::ok) {
                 if !file.file_type().is_ok_and(|kind| kind.is_file()) {
                     continue;
@@ -404,10 +421,17 @@ fn harvest_crate_cache(home_base: &Path, original: &Path) {
                 if src.extension().and_then(|ext| ext.to_str()) != Some("crate") {
                     continue;
                 }
-                let dst = dst_dir.join(file.file_name());
-                if dst.exists() {
+                if cached.contains(&file.file_name()) {
                     continue;
                 }
+                let complete = src.file_stem().is_some_and(|package| {
+                    fs::metadata(unpacked.join(package).join(".cargo-ok"))
+                        .is_ok_and(|ok| ok.len() > 0)
+                });
+                if !complete {
+                    continue;
+                }
+                let dst = dst_dir.join(file.file_name());
                 if fs::create_dir_all(&dst_dir).is_ok() {
                     let _ = fs::hard_link(&src, &dst);
                 }
@@ -1181,6 +1205,16 @@ mod tests {
         fs::create_dir_all(&reg_dir).unwrap();
         let crate_a = reg_dir.join("serde-1.0.210.crate");
         fs::write(&crate_a, b"fake-crate-archive-bytes").unwrap();
+        // cargo writes this once it has unpacked the whole archive.
+        let unpacked = home_a
+            .join("registry")
+            .join("src")
+            .join("index.crates.io-1949cf8c6b5b557f")
+            .join("serde-1.0.210");
+        fs::create_dir_all(&unpacked).unwrap();
+        fs::write(unpacked.join(".cargo-ok"), b"{\"v\":1}").unwrap();
+        // A download cut short is never unpacked.
+        fs::write(reg_dir.join("half-1.0.0.crate"), b"trunc").unwrap();
 
         let home_b = publish_context(&original, &wt_b, None, &homes).unwrap();
         let crate_b = home_b
@@ -1193,6 +1227,11 @@ mod tests {
             "second home should be seeded with .crate"
         );
         assert_eq!(fs::read(&crate_b).unwrap(), b"fake-crate-archive-bytes");
+
+        assert!(
+            !crate_b.with_file_name("half-1.0.0.crate").exists(),
+            "an archive no cargo unpacked is not shared"
+        );
 
         let cached = crate::store::home::crate_cache(&homes, &original)
             .join("index.crates.io-1949cf8c6b5b557f")

@@ -435,6 +435,34 @@ fn a_new_worktree_builds_warm_in_a_removed_ones_build_directory() {
     );
 }
 
+/// A record another version of heli wrote is not used, and the note of the
+/// recycling says so: a run's daemon has no stderr to say it on.
+#[test]
+fn recycling_says_why_another_versions_record_is_not_used() {
+    let repo = Repo::new();
+    let a = repo.add_worktree("a");
+    repo.build(&a);
+    let a_dir = repo.build_dir_of(&a);
+    wait_for_record(&a_dir);
+    repo.fixture.kill_daemon();
+    let record = std::fs::read_to_string(record_file(&a_dir)).expect("the record");
+    assert!(record.contains(r#""hash":"blake3""#), "{record}");
+    std::fs::write(
+        record_file(&a_dir),
+        record.replace(r#""hash":"blake3""#, r#""hash":"sha256""#),
+    )
+    .expect("write the record");
+    let b = repo.replace_worktree("a", "b");
+
+    let (_, stderr) = repo.build(&b);
+
+    let note = stderr
+        .lines()
+        .find(|line| line.starts_with("cargo-heli: note: recycled "))
+        .unwrap_or_else(|| panic!("no note of the recycling: {stderr}"));
+    assert!(note.contains("another version of heli"), "{note}");
+}
+
 /// The source-state record heli writes in build directory `dir` after
 /// each run.
 fn record_file(dir: &Path) -> PathBuf {

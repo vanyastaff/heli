@@ -109,10 +109,10 @@ fn wait_for_sample(fixture: &Fixture, available_mb: u64) -> Value {
     })
 }
 
-/// A heli run in flight, waiting for its gate, until dropped: while it
-/// runs, the pool is never quiet, so no top-up hides what the governor does.
-/// Idle, it holds its command slot and one free token in its run pool
-/// (docs/host-pool.md, "Run pools"), which the host pool counts in use.
+/// A heli run in flight, waiting for its gate, until dropped. Its slots are
+/// lent to it, so a top-up never gives them back. Idle, it holds its command
+/// slot and one free token in its run pool (docs/host-pool.md, "Run pools"),
+/// which the host pool counts in use.
 struct InFlight {
     run: Option<Child>,
     gate: std::path::PathBuf,
@@ -444,41 +444,32 @@ fn slots_lost_before_a_restart_come_back_to_the_adopted_pool() {
     assert!(openings[1].contains(": adopted, "), "{log}");
 }
 
-/// A top-up waits until no heli run has been in flight for 2 s: a run's
-/// processes may hold slots they will give back.
+/// A top-up waits until no other process has held the host pool for 2 s: a
+/// holder may still give back a slot it took.
 #[test]
-fn a_top_up_waits_2_s_after_the_last_run() {
+fn a_top_up_waits_2_s_after_the_last_holder() {
     let fixture = Fixture::new("basic");
     fixture.configure("[pool]\nslots = 3\n");
     fixture.set_clock(0);
-    let echo = fixture.echo_args();
     fixture.start_daemon();
-    let gate = fixture.path("gate");
-    let run = fixture
-        .heli(["exec", "--"])
-        .arg(&echo)
-        .env("ECHO_WAIT_FOR", &gate)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("start heli");
-    fixture.wait_for_status("the run and its two slots", |status| {
-        !support::runs(status).is_empty() && status["pool"]["in_use"] == 2
-    });
+    let holder = jobserver::Client::open(&fixture.pool());
     let lost = jobserver::Client::open(&fixture.pool());
     lost.take();
     drop(lost);
     for available in 40_000..40_004 {
         assert_eq!(
             sample(&fixture, available)["pool"],
-            pool(3, 0, 0, 3),
-            "while the run is in flight, with its spare token"
+            pool(3, 2, 0, 1),
+            "while another process holds the pool"
         );
     }
-
-    std::fs::write(&gate, "").expect("open the gate");
-    assert_success(&run.wait_with_output().expect("wait"), "cargo heli exec");
-    fixture.wait_for_status("the run to end", |status| support::runs(status).is_empty());
+    let blocked = fixture.status()["top_up_blocked"].clone();
+    assert_eq!(
+        (&blocked["slots"], &blocked["holders"], &blocked["excluded"]),
+        (&json!(1), &json!(1), &json!(0)),
+        "status says what the top-up waits for: {blocked}"
+    );
+    drop(holder);
     for (available, waited) in [(40_010, 0), (40_011, 1000)] {
         assert_eq!(
             sample(&fixture, available)["pool"],
@@ -491,6 +482,65 @@ fn a_top_up_waits_2_s_after_the_last_run() {
         pool(3, 3, 0, 0),
         "quiet for 2 s"
     );
+}
+
+/// Regression for #148 with an explicit exec in flight: its guardian holds
+/// the host pool for a replacement daemon, but this daemon counts its command
+/// slot already, so slots lost to a killed holder come back beside it.
+#[test]
+fn a_top_up_is_not_blocked_by_a_live_execs_guardian() {
+    let fixture = Fixture::new("basic");
+    fixture.configure("[pool]\nslots = 3\n");
+    fixture.set_clock(0);
+    fixture.start_daemon();
+    let _run = InFlight::start(&fixture);
+    let lost = jobserver::Client::open(&fixture.pool());
+    lost.take();
+    drop(lost);
+    assert_eq!(fixture.status()["pool"], pool(3, 0, 0, 3), "a slot lost");
+    let (status, _) = sample_until(&fixture, "the top-up", 40_000, |status| {
+        status["pool"]["free"] != 0
+    });
+    assert_eq!(
+        status["pool"],
+        pool(3, 1, 0, 2),
+        "the exec's slots stay lent"
+    );
+}
+
+/// A daemon that handed over serves its runs with their slots, and the new
+/// daemon does not report those as external: the free slots in a retiring
+/// run's pool are heli's own too.
+#[test]
+fn slots_of_a_retiring_daemon_are_not_external() {
+    let fixture = Fixture::new("basic");
+    fixture.configure("[pool]\nslots = 3\n");
+    fixture.start_daemon();
+    let _run = InFlight::start(&fixture);
+    let stopped = fixture.heli(["stop"]).output().expect("run heli stop");
+    assert_success(&stopped, "cargo heli stop");
+    fixture.wait_for_status("the daemon to hand over", |status| {
+        status["daemon"].is_null()
+    });
+    fixture.start_daemon();
+    let status = fixture.status();
+    assert_eq!(
+        status["retiring"].as_array().map(Vec::len),
+        Some(1),
+        "{status}"
+    );
+    assert_eq!(status["pool"], pool(3, 1, 0, 2), "{status}");
+    assert!(status["external_slots"].is_null(), "{status}");
+    // Nor are they missing: the governor shows its figures once it has
+    // sampled.
+    let status = fixture.wait_for_status("a sample", |status| !status["memory"].is_null());
+    assert!(status["top_up_blocked"].is_null(), "{status}");
+
+    // A slot a bare process holds is external.
+    let bare = jobserver::Client::open(&fixture.pool());
+    bare.take();
+    assert_eq!(fixture.status()["external_slots"], 1);
+    bare.give(1);
 }
 
 /// Free slots above the target (here, a slot given back that was never
@@ -751,7 +801,7 @@ fn a_top_up_restores_host_slots_while_run_pool_runs_are_in_flight() {
     let gate = fixture.path("gate");
     let run = fixture
         .heli(["build", "-p", "gated"])
-        .env("GATE", &gate)
+        .env("HELI_FIXTURE_GATE", &gate)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
@@ -789,4 +839,61 @@ fn a_top_up_restores_host_slots_while_run_pool_runs_are_in_flight() {
         "lost host-pool slots did not recover while a run-pool build was in flight: {}",
         fixture.status()
     );
+}
+
+/// Regression for #148 through real cargo (Windows): the outer `cargo.exe`
+/// of `cargo heli` opens the host pool named in its `CARGO_MAKEFLAGS` and
+/// holds it while it waits, which must not keep lost slots from coming back.
+/// Any other holder still does.
+#[cfg(windows)]
+#[test]
+fn a_top_up_ignores_the_cargo_that_runs_cargo_heli() {
+    let fixture = Fixture::new("basic");
+    fixture.configure("[pool]\nslots = 3\n");
+    fixture.set_clock(0);
+    fixture.start_daemon();
+    let gate = fixture.path("gate");
+    let mut paths = vec![
+        support::heli_binary()
+            .parent()
+            .expect("the binary's directory")
+            .to_path_buf(),
+    ];
+    paths.extend(std::env::split_paths(
+        &std::env::var_os("PATH").unwrap_or_default(),
+    ));
+    let run = fixture
+        .cargo(["heli", "build", "-p", "gated"])
+        .env("PATH", std::env::join_paths(paths).expect("a PATH"))
+        .env("CARGO_MAKEFLAGS", fixture.makeflags())
+        .env("HELI_FIXTURE_GATE", &gate)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("start cargo heli build");
+    fixture.wait_for_status("the gated build to hold a slot", |status| {
+        !support::runs(status).is_empty() && status["pool"]["in_use"].as_u64().unwrap_or(0) >= 1
+    });
+    let holder = jobserver::Client::open(&fixture.pool());
+    let free = fixture.status()["pool"]["free"].as_u64().unwrap_or(0);
+    assert!(free >= 1, "no free slot to lose: {}", fixture.status());
+    let lost = jobserver::Client::open(&fixture.pool());
+    for _ in 0..free {
+        lost.take();
+    }
+    drop(lost);
+    for available in 40_000..40_004 {
+        assert_eq!(
+            sample(&fixture, available)["pool"]["free"],
+            0,
+            "another process holds the pool"
+        );
+    }
+    drop(holder);
+    let (status, _) = sample_until(&fixture, "the top-up", 40_010, |status| {
+        status["pool"]["free"] != 0
+    });
+    assert!(!support::runs(&status).is_empty(), "the build is in flight");
+    std::fs::write(&gate, "").expect("open the gate");
+    assert_success(&run.wait_with_output().expect("wait"), "cargo heli build");
 }

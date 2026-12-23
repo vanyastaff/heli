@@ -28,9 +28,11 @@
 //! tier 5 for the home of a live worktree idle for `dir_hours`. A home is
 //! evicted whole, into [`trash`] beside it, on its volume; a worktree that
 //! runs again gets a new one, and downloads again. A home counts toward the
-//! budget like any directory, and `status` and `gc` list it as `home`.
+//! budget like any directory, but for the archives it shares through
+//! [`CRATE_CACHE`] ([`shared_archive`]), and `status` and `gc` list it as
+//! `home`.
 
-use std::fs;
+use std::fs::{self, File};
 use std::io;
 use std::path::{Path, PathBuf};
 
@@ -98,12 +100,78 @@ pub fn crate_cache(home_base: &Path, original_home: &Path) -> PathBuf {
     home_base.join(CRATE_CACHE).join(key)
 }
 
+/// Whether `path` is a `.crate` archive in a Cargo home's `registry/cache/`
+/// that has other names too: the homes and the shared cache hard-link one
+/// file, so deleting this name frees nothing, and it counts in no home's size
+/// (#131).
+pub(crate) fn shared_archive(path: &Path) -> bool {
+    let named = |dir: Option<&Path>, name: &str| {
+        dir.and_then(Path::file_name).is_some_and(|dir| dir == name)
+    };
+    let cache = path.parent().and_then(Path::parent);
+    path.extension()
+        .is_some_and(|extension| extension == "crate")
+        && named(cache, "cache")
+        && named(cache.and_then(Path::parent), "registry")
+        && hard_link_count(path).is_some_and(|links| links > 1)
+}
+
+/// How long a note that a home links an archive stands before a pass writes
+/// it again, in seconds.
+const NOTED_FOR: u64 = 3600;
+
+/// Writes down that a home links each archive of `<state>/h/.crate-cache/`
+/// that one does (`nlink > 1`): the time of the empty `<name>.linked` beside
+/// it, which [`prune_crate_cache`] counts its age from. A pass does this
+/// before it evicts: a home it retires may be deleted from the trash at any
+/// moment after, by the daemon's deleter or another pass's.
+pub fn note_linked_archives(state_dir: &Path) {
+    cached_archives(state_dir, |path| {
+        let note = path.with_extension("linked");
+        if hard_link_count(path).is_some_and(|links| links > 1)
+            && age(&note, crate::clock::now()).is_none_or(|age| age >= NOTED_FOR)
+        {
+            // Truncating an empty file may leave its time: write it.
+            if let Ok(file) = File::create(&note) {
+                let _ = file.set_modified(std::time::SystemTime::now());
+            }
+        }
+    });
+}
+
 /// Removes `.crate` files in `<state>/h/.crate-cache/` that no isolated home
-/// links anymore (`nlink == 1`) and whose modified time is older than
-/// `max_age_secs`, then removes any empty directories left behind.
+/// links anymore (`nlink == 1`), none having linked them for `max_age_secs`
+/// ([`note_linked_archives`]; an archive never noted counts from its
+/// download), then removes any empty directories left behind.
 pub fn prune_crate_cache(state_dir: &Path, max_age_secs: u64) {
-    let root = base(state_dir).join(CRATE_CACHE);
     let now = crate::clock::now();
+    cached_archives(state_dir, |path| {
+        if hard_link_count(path) != Some(1) {
+            return;
+        }
+        let note = path.with_extension("linked");
+        let unused = [age(path, now), age(&note, now)]
+            .into_iter()
+            .flatten()
+            .min();
+        if unused.unwrap_or(0) >= max_age_secs && fs::remove_file(path).is_ok() {
+            let _ = fs::remove_file(&note);
+        }
+    });
+}
+
+/// How long before `now` the file `path` was written, in seconds.
+fn age(path: &Path, now: u64) -> Option<u64> {
+    fs::metadata(path)
+        .and_then(|meta| meta.modified())
+        .ok()
+        .map(|time| now.saturating_sub(crate::clock::unix_seconds(time)))
+}
+
+/// Calls `each` with every `.crate` file in `<state>/h/.crate-cache/`, and
+/// removes the directories it finds or leaves empty.
+fn cached_archives(state_dir: &Path, mut each: impl FnMut(&Path)) {
+    let root = base(state_dir).join(CRATE_CACHE);
     let Ok(homes) = fs::read_dir(&root) else {
         return;
     };
@@ -126,19 +194,8 @@ pub fn prune_crate_cache(state_dir: &Path, max_age_secs: u64) {
                     continue;
                 }
                 let path = file.path();
-                if path.extension().and_then(|ext| ext.to_str()) != Some("crate") {
-                    continue;
-                }
-                if hard_link_count(&path) != Some(1) {
-                    continue;
-                }
-                let age = file
-                    .metadata()
-                    .and_then(|meta| meta.modified())
-                    .map(|time| now.saturating_sub(crate::clock::unix_seconds(time)))
-                    .unwrap_or(0);
-                if age >= max_age_secs {
-                    let _ = fs::remove_file(&path);
+                if path.extension().and_then(|ext| ext.to_str()) == Some("crate") {
+                    each(&path);
                 }
             }
             let _ = fs::remove_dir(registry.path());
@@ -155,12 +212,15 @@ fn hard_link_count(path: &Path) -> Option<u64> {
 
 #[cfg(windows)]
 fn hard_link_count(path: &Path) -> Option<u64> {
+    use std::os::windows::fs::OpenOptionsExt;
     use std::os::windows::io::AsRawHandle;
 
     use windows_sys::Win32::Storage::FileSystem::{
         BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
     };
-    let file = fs::File::open(path).ok()?;
+    // No access to the data: the count is in the file's attributes, and a
+    // virus scanner looks into a file that is opened to be read.
+    let file = fs::File::options().access_mode(0).open(path).ok()?;
     let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
     let ok = unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) };
     (ok != 0).then_some(u64::from(info.nNumberOfLinks))
@@ -227,6 +287,33 @@ mod tests {
                 Path::new("home").join(".package-cache")
             ]
         );
+    }
+
+    /// The age that prunes an archive counts from when a home last linked it,
+    /// not from its download.
+    #[test]
+    fn an_old_archive_outlives_the_home_that_last_linked_it() {
+        let dir = tempfile::tempdir().expect("dir");
+        let registry = base(dir.path()).join(CRATE_CACHE).join("key").join("index");
+        std::fs::create_dir_all(&registry).expect("cache");
+        let cached = registry.join("serde-1.0.0.crate");
+        std::fs::write(&cached, "archive").expect("archive");
+        std::fs::File::options()
+            .write(true)
+            .open(&cached)
+            .expect("open")
+            .set_modified(std::time::UNIX_EPOCH)
+            .expect("downloaded long ago");
+        let linked = dir.path().join("in-a-home.crate");
+        std::fs::hard_link(&cached, &linked).expect("link");
+        // A pass notes it, retires the home, and the trash is emptied before
+        // the pass prunes.
+        note_linked_archives(dir.path());
+        std::fs::remove_file(&linked).expect("home retired");
+        prune_crate_cache(dir.path(), 3600);
+        assert!(cached.is_file(), "a home linked it a moment ago");
+        prune_crate_cache(dir.path(), 0);
+        assert!(!registry.exists(), "unlinked past its age, it goes whole");
     }
 
     #[test]

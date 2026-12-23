@@ -33,12 +33,15 @@
 //!   as it gets one; else it goes back to the run's pool (see
 //!   [`Broker::take_back`]). Nothing running is interrupted.
 //! - **Exact accounting.** A run uses the slots lent to it less those free
-//!   in its pool, plus its command or test slots. When it ends, everything
+//!   in its pool, plus its command and test slots. When it ends, everything
 //!   lent to it goes back to the host pool, whatever its processes still held
 //!   ([`Broker::close`]).
 //! - **Command slots.** An explicit exec asks for one slot for its whole
 //!   process ([`Broker::take_command_slot`]), since an arbitrary program
 //!   cannot take a jobserver token itself. The daemon holds it until close.
+//!   One exec started inside another run needs none while that run's
+//!   progress covers it ([`Broker::cover`]); a second one at the same time
+//!   does. Command slots and test slots are counted apart.
 //! - **Test slots.** Before its test phase, a test run asks for K slots
 //!   ([`Broker::take_test_slots`]) and waits for them at most a few
 //!   seconds. Free slots in its own pool count first; it then waits like
@@ -54,8 +57,9 @@
 //! **Saturation** (docs/host-pool.md, "Saturation"): the pool is saturated
 //! while the host pool has no free slot, two runs or more are active and
 //! one of them waits; a spell of it ends once it has not been for [`CALM`].
-//! Nothing changes for that: no run is held back. The
-//! broker only counts it, for `status` and the runs' stderr
+//! No run is held back for it (only a run no client follows may be cancelled
+//! while it goes on, [`Broker::contended`]). The
+//! broker counts it, for `status` and the runs' stderr
 //! ([`Broker::pressure`], [`Broker::crowding`]), and reports each spell
 //! that lasted [`SATURATED_AFTER`] or more as it ends ([`Spell`]). It also
 //! keeps every run's waits for a lent slot over the last [`WINDOW`].
@@ -187,6 +191,13 @@ struct Run {
     /// When the run pool was last seen with a free slot: a wait for a lent
     /// slot began no earlier.
     last_free: Instant,
+    /// The command slot of an explicit exec.
+    command: CommandSlot,
+    /// The run whose progress this one, started inside it, runs under
+    /// instead of holding a command slot.
+    covered_by: Option<RunId>,
+    /// Whether this run's progress can cover one run started inside it.
+    covers: bool,
     /// Test slots asked for, and held: taken from the host pool, kept by
     /// the daemon for the run's test threads.
     test_wanted: u32,
@@ -196,6 +207,14 @@ struct Run {
     /// A waiter could not be made: slots are not taken back.
     unreclaimable: bool,
     loans: Loans,
+}
+
+/// The command slot of a run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CommandSlot {
+    No,
+    Wanted,
+    Held,
 }
 
 /// The broker's waiter on a run pool, which takes slots back from the run.
@@ -317,22 +336,39 @@ impl Broker {
         self.changed.notify_all();
     }
 
-    /// How many runs other than `except` may be waiting for a slot, counted
-    /// now.
-    pub fn waiting(&self, except: RunId) -> usize {
+    /// How many runs other than `except` wait for a slot of a pool that is
+    /// really contended: the pool has been saturated for [`SATURATED_AFTER`]
+    /// or more, and they wait now. 0 when it has not: a run pool is empty for
+    /// a moment whenever its processes take what it was lent, however idle
+    /// the host pool is, and that is nothing to act on.
+    pub fn contended(&self, except: &[RunId]) -> usize {
         let mut state = self.lock();
-        state.observe(Instant::now());
+        let now = Instant::now();
+        state.observe(now);
+        if state
+            .saturated
+            .as_ref()
+            .is_none_or(|spell| now.saturating_duration_since(spell.since) < SATURATED_AFTER)
+        {
+            return 0;
+        }
         state
             .runs
             .iter()
-            .filter(|(id, run)| **id != except && run.waiting())
+            .filter(|(id, run)| !except.contains(id) && run.waiting())
             .count()
     }
 
     /// Takes up to `wanted` test slots for run `id`, waiting for them at
-    /// most `within`, and returns how many it got. The daemon holds them
-    /// until [`Broker::release_test_slots`].
-    pub fn take_test_slots(self: &Arc<Self>, id: RunId, wanted: u32, within: Duration) -> u32 {
+    /// most `within`, or until `cancelled`, and returns how many it got. The
+    /// daemon holds them until [`Broker::release_test_slots`].
+    pub fn take_test_slots(
+        self: &Arc<Self>,
+        id: RunId,
+        wanted: u32,
+        within: Duration,
+        cancelled: impl Fn() -> bool,
+    ) -> u32 {
         let deadline = Instant::now() + within;
         let mut state = self.lock();
         if let Some(run) = state.runs.get_mut(&id) {
@@ -344,24 +380,90 @@ impl Broker {
                 return 0;
             };
             let now = Instant::now();
-            if run.test_held >= wanted || now >= deadline {
+            if run.test_held >= wanted || now >= deadline || cancelled() {
                 run.test_wanted = run.test_held;
                 return run.test_held;
             }
-            state = self
-                .changed
-                .wait_timeout(state, deadline - now)
-                .unwrap_or_else(PoisonError::into_inner)
-                .0;
+            state = self.wait_until(state, deadline);
         }
     }
 
     /// Takes the one command slot of an explicit exec, waiting at most
-    /// `within`. The daemon holds it until [`Broker::close`], because an
-    /// arbitrary program cannot take a jobserver token for itself. A nested
-    /// exec does not ask for one: its ancestor already accounts for progress.
-    pub fn take_command_slot(self: &Arc<Self>, id: RunId, within: Duration) -> bool {
-        self.take_test_slots(id, 1, within) == 1
+    /// `within`, or until `cancelled`. The daemon holds it until
+    /// [`Broker::close`], because an arbitrary program cannot take a
+    /// jobserver token for itself. A run whose wait ends without one covers
+    /// no run started inside it ([`Broker::cover`]).
+    pub fn take_command_slot(
+        self: &Arc<Self>,
+        id: RunId,
+        within: Duration,
+        cancelled: impl Fn() -> bool,
+    ) -> bool {
+        let deadline = Instant::now() + within;
+        let mut state = self.lock();
+        if let Some(run) = state.runs.get_mut(&id) {
+            run.command = CommandSlot::Wanted;
+        }
+        self.balance(&mut state);
+        loop {
+            let Some(run) = state.runs.get_mut(&id) else {
+                return false;
+            };
+            if run.command == CommandSlot::Held {
+                return true;
+            }
+            if Instant::now() >= deadline || cancelled() {
+                // Without a slot of its own it has none to lend a child.
+                run.command = CommandSlot::No;
+                run.covers = false;
+                return false;
+            }
+            state = self.wait_until(state, deadline);
+        }
+    }
+
+    /// Lets run `id`, started inside run `parent`, run under `parent`'s
+    /// progress instead of holding a command slot: the parent mostly waits
+    /// for what it started. A parent covers one run at a time, so a fan-out
+    /// takes slots past the first. `false` when `parent` cannot cover it.
+    pub fn cover(&self, id: RunId, parent: RunId) -> bool {
+        let mut state = self.lock();
+        let free = state.runs.get(&parent).is_some_and(|run| run.covers)
+            && !state
+                .runs
+                .values()
+                .any(|run| run.covered_by == Some(parent));
+        if !free {
+            return false;
+        }
+        match state.runs.get_mut(&id) {
+            Some(run) => {
+                run.covered_by = Some(parent);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Run `id` declined its command slot as one that only waits: its
+    /// progress covers no run started inside it.
+    pub fn decline_command_slot(&self, id: RunId) {
+        if let Some(run) = self.lock().runs.get_mut(&id) {
+            run.covers = false;
+        }
+    }
+
+    /// Waits for the broker to move a slot, or until `deadline`.
+    fn wait_until<'a>(
+        &self,
+        state: MutexGuard<'a, State>,
+        deadline: Instant,
+    ) -> MutexGuard<'a, State> {
+        let left = deadline.saturating_duration_since(Instant::now());
+        self.changed
+            .wait_timeout(state, left)
+            .unwrap_or_else(PoisonError::into_inner)
+            .0
     }
 
     /// Gives run `id`'s test slots back to the host pool.
@@ -445,9 +547,9 @@ impl Broker {
     }
 
     /// Slots the broker has taken out of the host pool and not yet given
-    /// back: those lent to run pools, and the test slots held for runs. The
-    /// host pool's top-up target leaves them out (docs/host-pool.md, "Bounded
-    /// top-up").
+    /// back: those lent to run pools, and the command and test slots held
+    /// for runs. The host pool's top-up target leaves them out
+    /// (docs/host-pool.md, "Bounded top-up").
     pub fn lent(&self) -> u32 {
         self.lent.load(Ordering::SeqCst)
     }
@@ -486,6 +588,9 @@ impl Broker {
     /// Moves slots as the module docs say, by the pools as counted at `now`.
     fn settle(self: &Arc<Self>, state: &mut State, now: Instant) {
         for run in state.runs.values_mut() {
+            if run.command == CommandSlot::Wanted && run.take_free() {
+                run.command = CommandSlot::Held;
+            }
             while run.test_held < run.test_wanted && run.take_free() {
                 run.test_held += 1;
             }
@@ -806,6 +911,9 @@ impl Run {
             free: 0,
             surplus_since: None,
             last_free: Instant::now(),
+            command: CommandSlot::No,
+            covered_by: None,
+            covers: true,
             test_wanted: 0,
             test_held: 0,
             reclaim: None,
@@ -854,10 +962,15 @@ impl Run {
         taken
     }
 
-    /// Gives the run a slot taken from the host pool: a test slot when it
-    /// waits for one, else a slot in its pool, with how long it waited for
-    /// it. `None` when it could not, and the slot is still the caller's.
+    /// Gives the run a slot taken from the host pool: its command slot or a
+    /// test slot when it waits for one, else a slot in its pool, with how
+    /// long it waited for it. `None` when it could not, and the slot is still
+    /// the caller's.
     fn lend(&mut self, now: Instant) -> Option<Option<Duration>> {
+        if self.command == CommandSlot::Wanted {
+            self.command = CommandSlot::Held;
+            return Some(None);
+        }
         if self.test_held < self.test_wanted {
             self.test_held += 1;
             return Some(None);
@@ -875,10 +988,16 @@ impl Run {
         Some(Some(wait))
     }
 
-    /// The slots the run uses: lent and not free in its pool, and its test
-    /// slots.
+    /// The slots the daemon holds for the run itself: its command slot and
+    /// its test slots.
+    fn daemon_held(&self) -> u32 {
+        u32::from(self.command == CommandSlot::Held) + self.test_held
+    }
+
+    /// The slots the run uses: lent and not free in its pool, and those the
+    /// daemon holds for it.
     fn in_use(&self) -> u32 {
-        self.lent.saturating_sub(self.free) + self.test_held
+        self.lent.saturating_sub(self.free) + self.daemon_held()
     }
 
     /// The slots the run uses for its weight.
@@ -888,12 +1007,14 @@ impl Run {
 
     /// The slots taken from the host pool for the run.
     fn holdings(&self) -> u32 {
-        self.lent + self.test_held
+        self.lent + self.daemon_held()
     }
 
     /// Whether the run may be waiting for a slot.
     fn waiting(&self) -> bool {
-        self.test_held < self.test_wanted || (self.pool.is_some() && self.free == 0)
+        self.command == CommandSlot::Wanted
+            || self.test_held < self.test_wanted
+            || (self.pool.is_some() && self.free == 0)
     }
 
     /// Whether the run uses or wants slots.

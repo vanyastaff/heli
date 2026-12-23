@@ -101,6 +101,8 @@ pub struct Recycled {
     /// times the donor's source-state record holds; `None` for conservative
     /// recycling.
     pub restored: Option<usize>,
+    /// The donor's record was not used: another version of heli wrote it.
+    pub foreign_record: bool,
 }
 
 impl Recycled {
@@ -124,6 +126,7 @@ impl Recycled {
     pub fn describe(&self) -> String {
         let precisely = match self.restored {
             Some(restored) => format!(", precisely ({restored} files got their recorded times)"),
+            None if self.foreign_record => format!(", not precisely ({FOREIGN_RECORD})"),
             None => String::new(),
         };
         format!(
@@ -134,6 +137,10 @@ impl Recycled {
         )
     }
 }
+
+/// Why a record that [`record::foreign`] tells of is not used.
+const FOREIGN_RECORD: &str =
+    "its source-state record is from another version of heli, with other digests";
 
 /// Gives the workspace `workspace` of `repository`, whose build directory
 /// cargo names `build_dir`, the most recently used orphan of the same
@@ -198,6 +205,7 @@ pub fn claim(
             continue;
         };
         let record = record::valid_after(&donor.path, last);
+        let foreign_record = record::foreign(&donor.path);
         let scratch = donor.path.join(".heli");
         let files = record::stage(&worktree, probe, &scratch, record.is_some())
             .map_err(|error| format!("cannot stage {}: {error}", worktree.display()))?;
@@ -205,6 +213,12 @@ pub fn claim(
         // artifact already (as in a worktree just made): nothing tells
         // which of them the donor built from the same content.
         if record.is_none() && !files.newer_than(&worktree, last.newest) {
+            if foreign_record {
+                failure = Some(format!(
+                    "{} is not recycled for a worktree older than its last build: {FOREIGN_RECORD}",
+                    donor.path.display()
+                ));
+            }
             continue;
         }
         let old = [claimed.donor().workspace.clone(), donor.path.clone()];
@@ -255,6 +269,7 @@ pub fn claim(
             workspace: workspace.to_path_buf(),
             invalidated,
             restored,
+            foreign_record,
         }));
     }
     failure.map_or(Ok(None), Err)

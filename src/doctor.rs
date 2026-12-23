@@ -89,6 +89,8 @@ pub struct Inputs {
     pub makeflags: Option<String>,
     /// `[cargo] home` of heli's configuration.
     pub home_mode: CargoHome,
+    /// Whether heli's configuration sets `[pool] link_slots`.
+    pub link_slots: bool,
     /// The build store that serves the working directory, when it exists:
     /// a configured `[store] paths` entry or the volume's default store.
     pub store: Option<PathBuf>,
@@ -292,9 +294,14 @@ pub fn gather(cwd: &Path) -> Inputs {
             inputs.home_mode = client.cargo.home;
             inputs.profiles = client.profiles;
         }
-        let store = std::fs::read_to_string(&path)
+        let table = std::fs::read_to_string(&path)
             .ok()
-            .and_then(|text| text.parse::<toml::Table>().ok())
+            .and_then(|text| text.parse::<toml::Table>().ok());
+        inputs.link_slots = table
+            .as_ref()
+            .and_then(|table| table.get("pool")?.get("link_slots"))
+            .is_some();
+        let store = table
             .and_then(|table| table.get("store").cloned())
             .and_then(|value| value.try_into::<crate::config::StoreConfig>().ok())
             .unwrap_or_default();
@@ -593,6 +600,20 @@ pub fn diagnose(inputs: &Inputs) -> Report {
                 "Nothing to do.",
             );
         }
+    }
+    if inputs.link_slots
+        && let Some(wrapper) = env("RUSTC_WRAPPER")
+            .or_else(|| env("CARGO_BUILD_RUSTC_WRAPPER"))
+            .or_else(|| setting("rustc-wrapper"))
+    {
+        add(
+            "link-slots",
+            "warn",
+            format!(
+                "[pool] link_slots is not applied: heli caps links from its own rustc wrapper, and {wrapper} is configured."
+            ),
+            "Remove the wrapper to cap links, or remove link_slots.",
+        );
     }
     for linker in ["mold", "lld", "wild"] {
         let table = |(_, table): &(PathBuf, toml::Table)| {
@@ -914,6 +935,11 @@ mod tests {
             ids(&diagnose(&inputs)),
             ["jobs", "target-dir", "rustc-wrapper", "linker"]
         );
+        let capped = Inputs {
+            link_slots: true,
+            ..inputs
+        };
+        assert!(ids(&diagnose(&capped)).contains(&"link-slots"));
     }
 
     /// An older daemon, an install that left no program and an old program

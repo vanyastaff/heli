@@ -14,9 +14,10 @@
 //! - **Return.** Above the high watermark (both figures), it gives every
 //!   withheld slot back. Between the two, nothing changes: the gap keeps it
 //!   from swinging back and forth.
-//! - **Top up.** Once the pool has been quiet for [`QUIET`] ([`quiet`]), it
+//! - **Top up.** Once the pool has been quiet for [`QUIET`] ([`Look::quiet`]), it
 //!   raises the free slots to the target, giving back the slots that
-//!   processes took with them when they died.
+//!   processes took with them when they died. While slots are missing and
+//!   the pool is not quiet, `status` says what keeps it so.
 //!
 //! Each of these goes to the event log (`super::events`). `status` shows a
 //! sample once the governor has acted on it.
@@ -31,8 +32,8 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 
 use crate::config::{Config, MemoryConfig, Seam};
-use crate::pool::{Adjustment, Pool};
-use crate::{config, memory, status};
+use crate::pool::{Adjustment, Holders, Pool};
+use crate::{clock, config, memory, status};
 
 use super::Log;
 use super::events::Events;
@@ -64,6 +65,9 @@ pub struct Governor {
     seam: Seam,
     /// The last sample, with its watermarks, for `status`.
     memory: Mutex<Option<status::Memory>>,
+    /// Why the pool is short of its target and cannot be topped up, for
+    /// `status`.
+    blocked: Mutex<Option<status::TopUpBlocked>>,
 }
 
 impl Governor {
@@ -79,6 +83,7 @@ impl Governor {
             config_file,
             seam,
             memory: Mutex::new(None),
+            blocked: Mutex::new(None),
         })
     }
 
@@ -91,12 +96,20 @@ impl Governor {
             .clone()
     }
 
+    /// Why slots are missing from the pool that cannot be given back yet, as
+    /// of the last sample; `None` when none are.
+    pub fn blocked(&self) -> Option<status::TopUpBlocked> {
+        *self.blocked.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     /// Governs `pool` until the daemon exits or hands over (`handed_over`),
     /// recording what it does in `events`, and its errors in `log`. `lent`
     /// tells the slots lent to run pools (Σ lent), `direct_runs` whether
-    /// any open run draws directly from the host pool, and
-    /// `ignored_handles` how many host-pool handles belong to idle outer
-    /// `cargo.exe heli` wrappers on Windows.
+    /// any open run draws directly from the host pool, `known_holders` the
+    /// processes that hold the pool for no slot of their own, and
+    /// `held_elsewhere` the slots retiring daemons hold for their runs
+    /// (`None` when one of them cannot tell), which `status` does not show
+    /// as missing.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn run(
         &self,
@@ -105,7 +118,8 @@ impl Governor {
         log: &Log,
         lent: impl Fn() -> u32,
         direct_runs: impl Fn() -> bool,
-        ignored_handles: impl Fn() -> u32,
+        known_holders: impl Fn() -> Vec<u32>,
+        held_elsewhere: impl Fn() -> Option<u32>,
         handed_over: &std::sync::atomic::AtomicBool,
     ) -> ! {
         let started = Instant::now();
@@ -135,12 +149,25 @@ impl Governor {
                 if let Ok(sample) = &sample {
                     self.govern(sample, pool, events, log);
                 }
-                quiet_since =
-                    quiet(pool, &direct_runs, &ignored_handles).then(|| quiet_since.unwrap_or(now));
+                let now_held = look(pool, &direct_runs, &known_holders);
+                quiet_since = now_held.quiet().then(|| quiet_since.unwrap_or(now));
+                // Read for `status` only: a retiring daemon rewrites its
+                // figure after its slots have moved, so the drain and the
+                // top-up do not go by it.
+                let elsewhere = held_elsewhere();
+                let short =
+                    pool.unaccounted(|| lent().saturating_add(elsewhere.unwrap_or_default()));
+                self.note_blocked(
+                    short,
+                    Look {
+                        direct_runs: now_held.direct_runs || elsewhere.is_none(),
+                        ..now_held
+                    },
+                );
                 if quiet_since.is_some_and(|since| now.saturating_sub(since) >= QUIET) {
                     // Quiet again once the free slots are counted: a cargo
                     // that started since the look above may have taken some.
-                    match pool.top_up(&lent, || quiet(pool, &direct_runs, &ignored_handles)) {
+                    match pool.top_up(&lent, || look(pool, &direct_runs, &known_holders).quiet()) {
                         Ok(Some(top_up)) => events.record("top-up", adjustment(top_up)),
                         Ok(None) => {}
                         Err(error) => log.write(&format!("cannot top the pool up: {error}")),
@@ -150,6 +177,19 @@ impl Governor {
             }
             std::thread::sleep(TICK);
         }
+    }
+
+    /// Records for `status` why `short` slots cannot come back, keeping since
+    /// when.
+    fn note_blocked(&self, short: u32, look: Look) {
+        let mut blocked = self.blocked.lock().unwrap_or_else(PoisonError::into_inner);
+        *blocked = (short > 0 && !look.quiet()).then(|| status::TopUpBlocked {
+            since: blocked.map_or_else(clock::now, |blocked| blocked.since),
+            slots: short,
+            holders: look.holders.map(|holders| holders.others),
+            excluded: look.holders.map_or(0, |holders| holders.excluded),
+            direct_runs: look.direct_runs,
+        });
     }
 
     /// Withholds a slot, or returns them, as `sample` asks.
@@ -219,14 +259,38 @@ impl Governor {
     }
 }
 
-/// Whether the host pool is quiet now: no heli run draws directly from it
-/// (runs with their own run pool draw only through the broker, whose loans
-/// `Σ lent` already leaves out of the target) and no other process holds
-/// the host pool open. Any live holder, not only a recognized cargo or
-/// compiler, may still return a slot; a command guardian also holds the
-/// host pool for an arbitrary exec whose daemon died.
-fn quiet(pool: &Pool, direct_runs: &impl Fn() -> bool, ignored_handles: &impl Fn() -> u32) -> bool {
-    !direct_runs() && !pool.held_by_others(ignored_handles())
+/// What may still give a slot back to the host pool.
+#[derive(Debug, Clone, Copy)]
+struct Look {
+    /// A heli run draws directly from the host pool (runs with their own run
+    /// pool draw only through the broker, whose loans `Σ lent` already leaves
+    /// out of the target).
+    direct_runs: bool,
+    /// Who else holds the pool open; `None` when that cannot be known.
+    holders: Option<Holders>,
+}
+
+impl Look {
+    /// Whether nothing may give a slot back: the pool is quiet. Any live
+    /// holder, not only a recognized cargo or compiler, may; where the
+    /// holders cannot be known, one may. A command guardian holds the pool
+    /// for an arbitrary exec whose daemon died, and counts unless this daemon
+    /// knows it (its command slot is then in `Σ lent`).
+    fn quiet(self) -> bool {
+        !self.direct_runs && self.holders.is_some_and(|holders| holders.others == 0)
+    }
+}
+
+/// Looks at who may give a slot back now.
+fn look(
+    pool: &Pool,
+    direct_runs: &impl Fn() -> bool,
+    known_holders: &impl Fn() -> Vec<u32>,
+) -> Look {
+    Look {
+        direct_runs: direct_runs(),
+        holders: pool.holders(known_holders).ok(),
+    }
 }
 
 /// An adjustment of the pool, as the event log has it.

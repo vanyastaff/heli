@@ -85,7 +85,7 @@ use events::Events;
 use governor::Governor;
 use key::Key;
 use live::Live;
-use registry::{Admission, Attached, Command, Registry, RunIds, Same};
+use registry::{Admission, Attached, Command, Elsewhere, Registry, RunIds, Same};
 use results::{Admitted, Before};
 use test_run::TestRun;
 
@@ -100,9 +100,6 @@ const BIND_WAIT: Duration = Duration::from_secs(5);
 /// How long a retired daemon tries to wake its own main thread, to exit
 /// there ([`Daemon::exit_if_retired`]), before it exits where it is.
 const WAKE_WAIT: Duration = Duration::from_secs(1);
-
-/// The longest `cancel` waits for a retiring daemon to end a run of its.
-const CANCEL_WAIT: Duration = Duration::from_secs(10);
 
 /// The longest a test run waits for its test slots (docs/runs.md, "Where a
 /// run can wait").
@@ -179,10 +176,16 @@ pub fn main() -> ! {
             let slots = pool.status().slots;
             Box::new(move |spell| events.record("saturated", saturated_event(spell, slots)))
         }),
+        weighing: Mutex::new(()),
         pool,
         governor,
         events,
-        runlog: RunLog::new(locations.run_logs(), Limits::configured(&config.log)),
+        runlog: RunLog::new(locations.run_logs(), Limits::configured(&config.log)).sparing({
+            let retiring_dir = locations.retiring_dir();
+            let handed_over = Arc::clone(&handed_over);
+            // A daemon that handed over leaves retention to the new one.
+            move || (!handed_over.load(Ordering::SeqCst)).then(|| runs_of_retiring(&retiring_dir))
+        }),
         results: results::Store::new(&locations.state_dir),
         lifecycle: Mutex::new(Lifecycle::default()),
         started_at: SystemTime::now(),
@@ -194,7 +197,7 @@ pub fn main() -> ! {
         retiring_dir: locations.retiring_dir(),
         handing_over: AtomicBool::new(false),
         handed_over,
-        wrappers: Mutex::new(std::collections::BTreeMap::new()),
+        known_holders: Mutex::new(std::collections::BTreeMap::new()),
     });
     {
         let daemon = Arc::clone(&daemon);
@@ -204,9 +207,13 @@ pub fn main() -> ! {
             move || broker.lent()
         };
         let direct_runs = move || broker.has_direct_runs();
-        let ignored_handles = {
+        let known_holders = {
             let daemon = Arc::clone(&daemon);
-            move || daemon.live_wrapper_handles()
+            move || daemon.known_holders()
+        };
+        let held_elsewhere = {
+            let retiring_dir = locations.retiring_dir();
+            move || held_slots_of(&retiring::live(&retiring_dir))
         };
         std::thread::spawn(move || {
             daemon.governor.run(
@@ -215,7 +222,8 @@ pub fn main() -> ! {
                 &daemon.log,
                 lent,
                 direct_runs,
-                ignored_handles,
+                known_holders,
+                held_elsewhere,
                 &daemon.handed_over,
             )
         });
@@ -358,6 +366,22 @@ fn fail(log: Option<&Log>, error: &str) -> ! {
     std::process::exit(1)
 }
 
+/// The numbers of the runs that the retiring daemons in `dir` have in
+/// flight.
+fn runs_of_retiring(dir: &Path) -> Vec<u64> {
+    retiring::runs_elsewhere(dir)
+        .into_iter()
+        .filter_map(|(_, run)| run.id.parse::<RunId>().ok())
+        .map(|run| run.number())
+        .collect()
+}
+
+/// The host-pool slots the retiring daemons of `records` hold for their
+/// runs; `None` when one of them does not say.
+fn held_slots_of(records: &[retiring::Record]) -> Option<u32> {
+    records.iter().map(|daemon| daemon.held_slots).sum()
+}
+
 /// Opens the host pool, of the size configured, or exits with failure.
 fn open_pool(locations: &Locations, config: &Config, log: &Log) -> Pool {
     let slots = config
@@ -407,6 +431,8 @@ struct Daemon {
     pool: Arc<Pool>,
     /// Lends the host pool's slots to the runs' own pools.
     broker: Arc<Broker>,
+    /// Held while a run's weight is read and applied ([`Daemon::weigh`]).
+    weighing: Mutex<()>,
     governor: Governor,
     events: Arc<Events>,
     runlog: RunLog,
@@ -431,29 +457,31 @@ struct Daemon {
     handing_over: AtomicBool,
     /// Handed over: the governor and the accountant stop.
     handed_over: Arc<AtomicBool>,
-    /// On Windows, parent `cargo.exe` PIDs of active `cargo heli …` clients
-    /// that opened the host pool semaphore before spawning `cargo-heli.exe`
-    /// and now only wait on it (mapping PID -> active client count).
-    wrappers: Mutex<std::collections::BTreeMap<u32, usize>>,
+    /// The PIDs of processes that hold the host pool open for no slot of
+    /// their own, each with how many runs named it: the outer `cargo.exe` of
+    /// an active `cargo heli` client on Windows (it opened the semaphore
+    /// before it spawned `cargo-heli.exe`, and only waits), and the guardian
+    /// of an exec whose command slot the broker counts.
+    known_holders: Mutex<std::collections::BTreeMap<u32, usize>>,
 }
 
-/// Drops a tracked `cargo.exe` wrapper PID when its client connection ends.
-struct WrapperGuard<'a> {
+/// Keeps a process among the known holders of the host pool until it drops.
+struct KnownHolder<'a> {
     daemon: &'a Daemon,
     pid: u32,
 }
 
-impl Drop for WrapperGuard<'_> {
+impl Drop for KnownHolder<'_> {
     fn drop(&mut self) {
-        let mut wrappers = self
+        let mut holders = self
             .daemon
-            .wrappers
+            .known_holders
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        if let Some(count) = wrappers.get_mut(&self.pid) {
+        if let Some(count) = holders.get_mut(&self.pid) {
             *count = count.saturating_sub(1);
             if *count == 0 {
-                wrappers.remove(&self.pid);
+                holders.remove(&self.pid);
             }
         }
     }
@@ -598,75 +626,53 @@ impl Daemon {
     }
 
     /// Cancels run `run` of a retiring daemon (docs/daemon.md, "Handover"),
-    /// when one lists it: asks it to, then answers once its record no longer
-    /// lists the run, within [`CANCEL_WAIT`]. `None` when no retiring daemon
-    /// has it.
+    /// when one lists it. `None` when no retiring daemon has it.
     fn cancel_retiring(&self, run: &str) -> Option<Reply> {
-        let lists = |pid: u32| {
-            retiring::live(&self.retiring_dir).iter().any(|record| {
-                record.pid == pid && record.runs.iter().any(|listed| listed.id == run)
-            })
-        };
-        let pid = retiring::live(&self.retiring_dir)
-            .into_iter()
-            .find(|record| record.runs.iter().any(|listed| listed.id == run))?
-            .pid;
-        if let Err(error) = retiring::ask_cancel(&self.retiring_dir, pid, run) {
-            return Some(Reply::CancelFailed {
-                message: format!("cannot ask the retiring daemon {pid} to cancel {run}: {error}"),
-            });
-        }
-        let deadline = Instant::now() + CANCEL_WAIT;
-        while lists(pid) {
-            if Instant::now() >= deadline {
-                return Some(Reply::CancelFailed {
-                    message: format!(
-                        "the retiring daemon {pid} did not end {run} within {} s",
-                        CANCEL_WAIT.as_secs()
-                    ),
-                });
+        Some(match retiring::cancel(&self.retiring_dir, run)? {
+            Ok(pid) => {
+                self.log
+                    .write(&format!("cancelled {run} of the retiring daemon {pid}"));
+                Reply::Cancelled
             }
-            std::thread::sleep(retiring::LOOK);
-        }
-        self.log
-            .write(&format!("cancelled {run} of the retiring daemon {pid}"));
-        Some(Reply::Cancelled)
+            Err(message) => Reply::CancelFailed { message },
+        })
     }
 
     /// Executes `request` for the client on `stream`, or attaches the
     /// client to the same run in flight (single-flight, for a verify or
     /// test run: the same key, from any worktree).
     /// On Windows, tracks the parent `cargo.exe` PID of a `cargo heli …`
-    /// client whose environment had `CARGO` and this daemon's host-pool
-    /// `CARGO_MAKEFLAGS`: that `cargo.exe` holds 1 idle handle to the host
-    /// pool semaphore while waiting for `cargo-heli.exe` to exit (#148).
-    fn track_wrapper(&self, stream: &Stream, request: &RunRequest) -> Option<WrapperGuard<'_>> {
-        if request.var("CARGO").is_none()
-            || request.var(execute::MAKEFLAGS_VAR) != Some(self.pool.makeflags().as_os_str())
-        {
+    /// client whose environment had `CARGO` and a `CARGO_MAKEFLAGS` naming
+    /// this daemon's host pool: that `cargo.exe` holds 1 idle handle to the
+    /// host pool semaphore while waiting for `cargo-heli.exe` to exit (#148).
+    fn track_wrapper(&self, stream: &Stream, request: &RunRequest) -> Option<KnownHolder<'_>> {
+        request.var("CARGO")?;
+        let makeflags = request.var(execute::MAKEFLAGS_VAR)?;
+        if !self.pool.is_named_by(makeflags) {
             return None;
         }
         let pid = stream.peer_pid().and_then(crate::pool::cargo_wrapper_pid)?;
-        let mut wrappers = self.wrappers.lock().unwrap_or_else(PoisonError::into_inner);
-        *wrappers.entry(pid).or_insert(0) += 1;
-        Some(WrapperGuard { daemon: self, pid })
+        Some(self.known_holder(pid))
     }
 
-    /// How many distinct live `cargo.exe heli` wrapper processes currently
-    /// hold an idle handle to the host pool semaphore.
-    fn live_wrapper_handles(&self) -> u32 {
-        let pids: Vec<u32> = self
-            .wrappers
+    /// Counts process `pid` among the known holders of the host pool.
+    fn known_holder(&self, pid: u32) -> KnownHolder<'_> {
+        let mut holders = self
+            .known_holders
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        *holders.entry(pid).or_insert(0) += 1;
+        KnownHolder { daemon: self, pid }
+    }
+
+    /// The known holders of the host pool.
+    fn known_holders(&self) -> Vec<u32> {
+        self.known_holders
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .keys()
             .copied()
-            .collect();
-        let alive = pids
-            .into_iter()
-            .filter(|&pid| crate::pool::is_process_alive(pid))
-            .count();
-        u32::try_from(alive).unwrap_or(u32::MAX)
+            .collect()
     }
 
     fn run(&self, mut stream: Stream, request: RunRequest) {
@@ -728,7 +734,14 @@ impl Daemon {
         match admission {
             // A run that waits for nothing keeps its key: its tree is the
             // one just snapshotted.
-            Admission::New { id, waits } => {
+            Admission::New { id, mut waits } => {
+                // The runs a retiring daemon still serves hold their
+                // worktrees as this daemon's own would.
+                let held = self.held_elsewhere(id);
+                if !held.is_empty() {
+                    self.registry.held_elsewhere(id, held);
+                    waits = true;
+                }
                 let key = key.filter(|_| !waits);
                 self.start(
                     stream,
@@ -757,12 +770,31 @@ impl Daemon {
         drop(serving);
     }
 
+    /// The runs of retiring daemons that run `id`, just admitted, has to
+    /// wait for at its worktree's lock.
+    fn held_elsewhere(&self, id: RunId) -> Vec<Elsewhere> {
+        let Some(claim) = self.registry.claim(id) else {
+            return Vec::new();
+        };
+        retiring::runs_elsewhere(&self.retiring_dir)
+            .into_iter()
+            .filter(|(record, run)| {
+                claim.conflicts(run, record.sources.get(&run.id).map(String::as_str))
+            })
+            .map(|(record, listed)| Elsewhere {
+                daemon: record.pid,
+                run: listed.id.clone(),
+                listed,
+            })
+            .collect()
+    }
+
     /// Follows run `run.id`, already in flight, for the client on `stream`,
     /// which asked for the same run (`request`).
     fn attach(&self, mut stream: Stream, request: &RunRequest, run: Attached) {
         let _pin = self.runlog.pin(run.id);
         if let Some(priority) = run.restored {
-            self.broker.reweigh(run.id, priority);
+            self.weigh(run.id);
             self.log
                 .write(&format!("{}: a client attached: {priority} again", run.id));
         }
@@ -864,8 +896,12 @@ impl Daemon {
         };
         // The worktree lock: its clients hear which runs it waits for, if
         // any.
-        self.registry
-            .wait_for_worktree(id, |runs| live.waiting(runs));
+        self.registry.wait_for_worktree(
+            id,
+            retiring::LOOK,
+            |held| retiring::still_held(&self.retiring_dir, held),
+            |runs| live.waiting(runs),
+        );
         if self.registry.cancelled(id) {
             let exit = self.registry.end(id, NEVER_STARTED, None);
             live.end(Reply::exited(exit));
@@ -923,38 +959,14 @@ impl Daemon {
             let recorded = record.output(Channel::Stderr, header.as_bytes());
             live.append(Channel::Stderr, header.into_bytes(), recorded);
         }
-        // An arbitrary command does not speak the jobserver protocol. Hold
-        // one token for it explicitly, as heavy does with a file lock, but
-        // preserve G1: after a bounded wait it runs without one. A nested
-        // exec shares its ancestor's accounted progress and must not wait
-        // for a second token from the same saturated pool.
-        let mut command_slot = false;
-        if request.profile.as_deref() == Some("exec") && !nested(request) {
-            let waiting = Instant::now();
-            let acquired = self.broker.take_command_slot(id, EXEC_SLOT_WAIT);
-            command_slot = acquired;
-            let waited = waiting.elapsed();
-            if waited >= EXEC_WAIT_NOTICE || !acquired {
-                self.events.record(
-                    "command-slot",
-                    serde_json::json!({
-                        "run": id.to_string(),
-                        "acquired": acquired,
-                        "wait_ms": waited.as_millis(),
-                    }),
-                );
-            }
-            if let Some(header) = exec_slot_header(id, acquired, waited) {
-                let recorded = record.output(Channel::Stderr, header.as_bytes());
-                live.append(Channel::Stderr, header.into_bytes(), recorded);
-            }
-        }
+        let command_slot = request.profile.as_deref() == Some(protocol::EXEC_PROFILE)
+            && self.command_slot(id, request, &mut record, live);
         // Where the workspace's own crates are shared, the compiler's
         // wrapper is told which workspace this run builds and the state of
         // its sources (`crate::crates`).
         let members = key
             .as_ref()
-            .and_then(|key| crate::crates::Members::of(request, key.snapshot.identity()));
+            .and_then(|key| crate::crates::Members::of(request, &key.snapshot));
         let mut run = Execution {
             request,
             epoch,
@@ -1018,6 +1030,62 @@ impl Daemon {
         }
     }
 
+    /// Takes the command slot of explicit exec `id`, if it needs one, and
+    /// tells whether it got it. An arbitrary command does not speak the
+    /// jobserver protocol, so the daemon holds one token for it, as heavy
+    /// does with a file lock; but it preserves G1: after a bounded wait the
+    /// command runs without one. None is taken for an exec that declined it
+    /// ([`execute::COMMAND_SLOT_VAR`]), nor for one started inside a run
+    /// whose progress covers it, so it never waits for a second token from
+    /// the pool its ancestor saturated.
+    fn command_slot(
+        &self,
+        id: RunId,
+        request: &RunRequest,
+        record: &mut Recorder<'_>,
+        live: &Live,
+    ) -> bool {
+        if request
+            .var(execute::COMMAND_SLOT_VAR)
+            .is_some_and(|value| value == "0")
+        {
+            self.broker.decline_command_slot(id);
+            return false;
+        }
+        let parent = request
+            .var(execute::RUN_VAR)
+            .and_then(|run| run.to_str()?.parse::<RunId>().ok());
+        if nested(request) && parent.is_some_and(|parent| self.broker.cover(id, parent)) {
+            return false;
+        }
+        let waiting = Instant::now();
+        self.registry.set_phase(id, Phase::Waiting);
+        let acquired = self
+            .broker
+            .take_command_slot(id, EXEC_SLOT_WAIT, || self.registry.cancelled(id));
+        self.registry.set_phase(id, Phase::Running);
+        // Cancelled meanwhile: it starts nothing, with or without a slot.
+        if self.registry.cancelled(id) {
+            return acquired;
+        }
+        let waited = waiting.elapsed();
+        if waited >= EXEC_WAIT_NOTICE || !acquired {
+            self.events.record(
+                "command-slot",
+                serde_json::json!({
+                    "run": id.to_string(),
+                    "acquired": acquired,
+                    "wait_ms": waited.as_millis(),
+                }),
+            );
+        }
+        if let Some(header) = exec_slot_header(id, acquired, waited) {
+            let recorded = record.output(Channel::Stderr, header.as_bytes());
+            live.append(Channel::Stderr, header.into_bytes(), recorded);
+        }
+        acquired
+    }
+
     /// Logs the tests of nextest run `id` that its slow-timeout killed, if
     /// any, as a `timeouts` event: under a saturated pool, a test that runs
     /// cargo itself waits for slots and times out.
@@ -1052,6 +1120,10 @@ impl Daemon {
         run: &mut Execution<'_, '_>,
         argv: &[OsString],
     ) -> Result<(i32, Option<i32>), Reply> {
+        // Cancelled while it waited (for a slot, say): nothing starts.
+        if self.registry.cancelled(run.id) {
+            return Ok((NEVER_STARTED, None));
+        }
         let activity = runtime_lease(run.request).map_err(|error| Reply::SpawnFailed {
             not_found: false,
             message: error.to_string(),
@@ -1075,6 +1147,9 @@ impl Daemon {
             message: error.to_string(),
         })?;
         let tree = Arc::new(tree);
+        // Its guardian holds the host pool for a replacement daemon; this one
+        // counts its command slot already.
+        let _guardian = run.command_slot.then(|| self.known_holder(child.id()));
         // From here on its clients never run the command themselves.
         run.live.spawned();
         if !self.registry.run(run.id, Arc::clone(&tree))
@@ -1124,7 +1199,11 @@ impl Daemon {
         let waiting = Instant::now();
         let share = self.broker.share(run.id);
         let wanted = test_slots_wanted(plan.asked(), share);
-        let slots = self.broker.take_test_slots(run.id, wanted, TEST_SLOT_WAIT);
+        let slots = self
+            .broker
+            .take_test_slots(run.id, wanted, TEST_SLOT_WAIT, || {
+                self.registry.cancelled(run.id)
+            });
         let header = test_header(run.id, slots, share, waiting.elapsed());
         let recorded = run.record.output(Channel::Stderr, header.as_bytes());
         run.live
@@ -1159,16 +1238,11 @@ impl Daemon {
     fn status(&self) -> Status {
         let place = session::here();
         let pool = self.pool.status();
-        let retiring = retiring::live(&self.retiring_dir);
-        let retiring_slots: u32 = retiring
-            .iter()
-            .flat_map(|daemon| &daemon.runs)
-            .map(|run| run.slots)
-            .sum();
-        let external = pool
-            .in_use
-            .saturating_sub(self.broker.lent())
-            .saturating_sub(retiring_slots);
+        let mut retiring = retiring::live(&self.retiring_dir);
+        for record in &mut retiring {
+            record.sources.clear();
+        }
+        let external = self.external_slots(&retiring);
         Status {
             schema: status::SCHEMA,
             daemon: Some(status::Daemon {
@@ -1192,8 +1266,29 @@ impl Daemon {
             last_gc: self.accounts.last_gc(),
             unmet_budget: self.accounts.unmet_budget(),
             retiring,
-            external_slots: (external > 0).then_some(external),
+            top_up_blocked: self.governor.blocked(),
+            external_slots: external.filter(|&slots| slots > 0),
         }
+    }
+
+    /// The host-pool slots in use that no heli daemon took: bare cargos',
+    /// other jobserver clients', and lost ones. `None` when they cannot be
+    /// told from heli's own: a run draws from the host pool directly, or a
+    /// `retiring` daemon does not say what it holds.
+    fn external_slots(&self, retiring: &[retiring::Record]) -> Option<u32> {
+        if self.broker.has_direct_runs() {
+            return None;
+        }
+        let elsewhere = held_slots_of(retiring)?;
+        Some(
+            self.pool
+                .unaccounted(|| self.broker.lent().saturating_add(elsewhere)),
+        )
+    }
+
+    /// The slots it holds for its runs, as its retiring record says.
+    fn held_slots(&self) -> Option<u32> {
+        (!self.broker.has_direct_runs()).then(|| self.broker.lent())
     }
 
     /// The runs in flight (and those that ended unfollowed), with the slots
@@ -1260,6 +1355,8 @@ impl Daemon {
             version: env!("CARGO_PKG_VERSION").to_owned(),
             since: clock::now(),
             runs,
+            held_slots: self.held_slots(),
+            sources: self.registry.sources(),
         };
         let in_flight = || -> Vec<status::Run> {
             self.runs()
@@ -1316,9 +1413,12 @@ impl Daemon {
                 let ids = |runs: &[status::Run]| -> Vec<String> {
                     runs.iter().map(|run| run.id.clone()).collect()
                 };
-                if ids(&now) != ids(&runs) {
+                let held = self.held_slots();
+                if ids(&now) != ids(&runs) || held != first.held_slots {
                     runs = now;
                     first.runs = runs.clone();
+                    first.held_slots = held;
+                    first.sources = self.registry.sources();
                     if let Err(error) = handover.update(&first) {
                         self.log
                             .write(&format!("cannot write the retiring record: {error}"));

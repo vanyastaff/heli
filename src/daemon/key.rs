@@ -43,16 +43,35 @@ use crate::{environment, source, worktree};
 const COMPOSITION: &[u8] = b"3";
 
 /// The local source inventories at one moment: Git trees and raw bytes.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct Snapshot {
     tree: Vec<u8>,
+    /// For a run that shares its workspace's own crates, with nothing
+    /// uncommitted: what tells later, cheaply, that no file was written
+    /// since.
+    stamp: Option<crate::crates::Stamp>,
 }
+
+/// By the sources' content alone: a file written again with what it held is
+/// no change of state.
+impl PartialEq for Snapshot {
+    fn eq(&self, other: &Self) -> bool {
+        self.tree == other.tree
+    }
+}
+
+impl Eq for Snapshot {}
 
 impl Snapshot {
     /// What tells this state of the sources from every other: the same in
     /// two worktrees whose files are the same.
     pub fn identity(&self) -> &[u8] {
         &self.tree
+    }
+
+    /// The stamp of the committed sources, where one was taken.
+    pub fn stamp(&self) -> Option<&crate::crates::Stamp> {
+        self.stamp.as_ref()
     }
 }
 
@@ -176,6 +195,15 @@ pub fn snapshot(request: &RunRequest, scratch: &Path) -> Result<Snapshot, String
             }
         }
     }
+    // Before the files are read: one written while they are then differs
+    // from the stamp.
+    let stamp = crate::crates::Members::asked(request)
+        .then(|| {
+            let roots: Vec<PathBuf> = roots.iter().cloned().collect();
+            let git = |root: &Path, args: &[&str]| git_at(request, root, args, None);
+            crate::crates::Stamp::of_committed(&roots, &git)
+        })
+        .flatten();
     let mut sources = Vec::new();
     for root in roots {
         // A worktree's own absolute path must not prevent reuse by its twin.
@@ -194,6 +222,7 @@ pub fn snapshot(request: &RunRequest, scratch: &Path) -> Result<Snapshot, String
     }
     Ok(Snapshot {
         tree: fields.finish().into_bytes(),
+        stamp,
     })
 }
 
@@ -258,14 +287,14 @@ fn raw_tree(
 }
 
 #[cfg(unix)]
-fn git_path(bytes: &[u8]) -> Result<PathBuf, String> {
+pub(crate) fn git_path(bytes: &[u8]) -> Result<PathBuf, String> {
     use std::ffi::OsString;
     use std::os::unix::ffi::OsStringExt;
     Ok(OsString::from_vec(bytes.to_vec()).into())
 }
 
 #[cfg(windows)]
-fn git_path(bytes: &[u8]) -> Result<PathBuf, String> {
+pub(crate) fn git_path(bytes: &[u8]) -> Result<PathBuf, String> {
     String::from_utf8(bytes.to_vec())
         .map(PathBuf::from)
         .map_err(|_| "a Git path is not UTF-8".to_owned())

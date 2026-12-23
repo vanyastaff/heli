@@ -16,14 +16,15 @@
 //!   directory's path replaced by a placeholder, the content of each crate
 //!   it is compiled against (`--extern`), the package's own `CARGO_*`
 //!   variables and `OUT_DIR`, what its build script generated in `OUT_DIR`,
-//!   and the variables the build script set for the compiler;
-//! - **an entry** in `<store>/.crates/<key>/`, on the build directory's
-//!   volume, holds the files rustc wrote (`.rlib`, `.rmeta`, a proc-macro's
+//!   the static libraries it bundles (`-l static=`), and the variables the build script set for the compiler;
+//! - **an entry** in `<store>/.crates/`, on the build directory's volume,
+//!   never changed once published: a key has one for each set of values and
+//!   files its compilations read, listed in `.crates/.variants/<key>`. It holds the files rustc wrote (`.rlib`, `.rmeta`, a proc-macro's
 //!   library, a build script's program), its dep-info and its messages,
 //!   with the build directory replaced by the placeholder, and what else the
 //!   compilation read: the variables in its dep-info (`# env-dep:`) and the
 //!   files outside the package's own directory, each with its digest;
-//! - **a hit** (an entry whose variables and files are as recorded) links
+//! - **a hit** (an entry of the key whose variables and files are as recorded) links
 //!   the files into `--out-dir` with hard links, writes the dep-info and
 //!   replays the messages with this build directory in them, and compiles
 //!   nothing: one physical copy on the volume for every build directory.
@@ -75,9 +76,29 @@ pub const ROOT_VAR: &str = "HELI_SHARED_ROOT";
 /// whose files are the same (`daemon::key::Snapshot`). The daemon sets it.
 pub const TREE_VAR: &str = "HELI_SHARED_TREE";
 
-/// The placeholder for the workspace's directory in what an entry of one
-/// of its own crates records.
-const WORKSPACE: &str = "\u{1}heli-workspace\u{1}";
+/// The [`Stamp`] of the sources such a run builds, where they are all
+/// committed: its digest, and the directories it covers. The daemon sets
+/// them.
+pub const STAMP_VAR: &str = "HELI_SHARED_STAMP";
+pub const STAMPED_VAR: &str = "HELI_SHARED_STAMPED";
+
+/// The file, in [`DIR`], with a line for what the wrapper did with each
+/// compilation it shares: `<unix seconds> <what> <crate> [why]`.
+const LOG: &str = "log";
+
+/// The size at which [`LOG`] is set aside as `log.1`, and begun again.
+const LOG_LIMIT: u64 = 4 << 20;
+
+/// The directory, in [`DIR`], where an entry is made before it is
+/// published.
+const STAGING: &str = ".staging";
+
+/// What the name of a broken entry moved into [`STAGING`] starts with.
+const DISCARDED: &str = "stale-";
+
+/// What the placeholders for the workspace's directory, in what an entry of
+/// one of its own crates records, have in common.
+const WORKSPACE: &str = "\u{1}heli-workspace";
 
 /// What a run that shares its workspace's own crates tells the compiler's
 /// wrapper.
@@ -87,17 +108,143 @@ pub struct Members {
     pub root: OsString,
     /// The state of its sources.
     pub tree: String,
+    /// What tells whether they are still in that state, and so whether
+    /// what this run compiles may be published under it. `None`: they held
+    /// uncommitted changes, and the run takes entries and makes none. A
+    /// worktree being edited has sources of its own, which no other
+    /// worktree comes to hold: each edit would leave an entry nothing
+    /// takes.
+    pub stamp: Option<Stamp>,
+}
+
+/// The files of the sources a run builds, as they were when it was keyed:
+/// their paths, sizes and times, which are told again without reading them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Stamp {
+    /// The directories it covers, as `PATH` lists them.
+    pub roots: OsString,
+    pub digest: String,
+}
+
+/// Runs git with these arguments in a directory, and returns its stdout.
+pub(crate) type Git<'a> = dyn Fn(&Path, &[&str]) -> Result<Vec<u8>, String> + 'a;
+
+impl Stamp {
+    /// The stamp of the worktrees `roots`; `None` where one holds a change
+    /// that is not committed (`Cargo.lock` aside: cargo writes it), or
+    /// cannot be told.
+    pub(crate) fn of_committed(roots: &[PathBuf], git: &Git<'_>) -> Option<Self> {
+        for root in roots {
+            let changes = git(
+                root,
+                &[
+                    "status",
+                    "--porcelain",
+                    "-z",
+                    "--untracked-files=normal",
+                    "--",
+                    ".",
+                    ":(exclude,glob)**/Cargo.lock",
+                ],
+            );
+            if !changes.ok()?.is_empty() {
+                return None;
+            }
+        }
+        Some(Self {
+            roots: std::env::join_paths(roots).ok()?,
+            digest: stamp(roots, git)?,
+        })
+    }
+
+    /// Whether the sources are as they were.
+    fn holds(&self) -> bool {
+        let roots: Vec<PathBuf> = std::env::split_paths(&self.roots).collect();
+        let git = |root: &Path, args: &[&str]| {
+            let output = Command::new("git")
+                .args(args)
+                .current_dir(root)
+                .env("GIT_OPTIONAL_LOCKS", "0")
+                .output()
+                .map_err(|error| error.to_string())?;
+            match output.status.success() {
+                true => Ok(output.stdout),
+                false => Err("git failed".to_owned()),
+            }
+        };
+        stamp(&roots, &git).is_some_and(|now| now == self.digest)
+    }
+}
+
+/// The digest of the path, size and time of every file of `roots` that git
+/// does not ignore, submodules included; `Cargo.lock` aside, which cargo
+/// writes while it builds, and whose choices are in each crate's key.
+fn stamp(roots: &[PathBuf], git: &Git<'_>) -> Option<String> {
+    let mut hasher = blake3::Hasher::new();
+    let mut field = |value: &[u8]| {
+        hasher.update(&(value.len() as u64).to_le_bytes());
+        hasher.update(value);
+    };
+    let mut pending = roots.to_vec();
+    while let Some(root) = pending.pop() {
+        let listed = git(
+            &root,
+            &[
+                "ls-files",
+                "-z",
+                "--cached",
+                "--others",
+                "--exclude-standard",
+            ],
+        )
+        .ok()?;
+        for path in listed
+            .split(|byte| *byte == 0)
+            .filter(|path| !path.is_empty())
+        {
+            let file = root.join(crate::daemon::key::git_path(path).ok()?);
+            if file.file_name() == Some(OsStr::new("Cargo.lock")) {
+                continue;
+            }
+            field(path);
+            match fs::symlink_metadata(&file) {
+                Ok(meta) if meta.is_dir() => {
+                    if file.join(".git").exists() {
+                        pending.push(file);
+                    }
+                }
+                Ok(meta) => {
+                    let written = meta
+                        .modified()
+                        .ok()?
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .ok()?;
+                    field(&meta.len().to_le_bytes());
+                    field(&written.as_nanos().to_le_bytes());
+                }
+                Err(_) => field(b"gone"),
+            }
+        }
+    }
+    Some(hasher.finalize().to_hex().to_string())
 }
 
 impl Members {
-    /// What the run of `request` tells the wrapper, its sources in the
-    /// state `tree`: something only where the request asks for it and its
-    /// workspace is found.
-    pub fn of(request: &crate::protocol::RunRequest, tree: &[u8]) -> Option<Self> {
-        let asked = request.env.iter().any(|(name, value)| {
+    /// Whether `request` asks to share its workspace's own crates.
+    pub(crate) fn asked(request: &crate::protocol::RunRequest) -> bool {
+        request.env.iter().any(|(name, value)| {
             crate::environment::same_name(&name.0, MEMBERS_VAR) && value.0 == "1"
-        });
-        if !asked {
+        })
+    }
+
+    /// What the run of `request` tells the wrapper, its sources as
+    /// `snapshot` has them: something only where the request asks for it
+    /// and its workspace is found.
+    pub fn of(
+        request: &crate::protocol::RunRequest,
+        snapshot: &crate::daemon::key::Snapshot,
+    ) -> Option<Self> {
+        if !Self::asked(request) {
             return None;
         }
         let workspace = crate::store::probe::Probe::request(request)
@@ -105,8 +252,27 @@ impl Members {
             .ok()?;
         Some(Self {
             root: workspace.root.into_os_string(),
-            tree: String::from_utf8(tree.to_vec()).ok()?,
+            tree: String::from_utf8(snapshot.identity().to_vec()).ok()?,
+            stamp: snapshot.stamp().cloned(),
         })
+    }
+
+    /// The stamp this process was told.
+    fn told_stamp() -> Option<Stamp> {
+        Some(Stamp {
+            roots: std::env::var_os(STAMPED_VAR)?,
+            digest: std::env::var(STAMP_VAR).ok()?,
+        })
+    }
+
+    /// Why what this run compiles of the workspace is not to be published
+    /// under the state of its sources; `None` when it is.
+    pub(crate) fn unpublishable(&self) -> Option<&'static str> {
+        match &self.stamp {
+            None => Some("the worktree had uncommitted changes when the run was keyed"),
+            Some(stamp) if !stamp.holds() => Some("the sources changed since the run was keyed"),
+            Some(_) => None,
+        }
     }
 
     /// What this process was told of the workspace the package in
@@ -121,6 +287,7 @@ impl Members {
         package.starts_with(&root).then_some(Self {
             root,
             tree: var(TREE_VAR)?.into_string().ok()?,
+            stamp: Self::told_stamp(),
         })
     }
 
@@ -140,17 +307,48 @@ impl Members {
         same.then_some(Self {
             root: cwd.into_os_string(),
             tree: var(TREE_VAR)?.into_string().ok()?,
+            stamp: Self::told_stamp(),
         })
     }
 }
 
-/// The placeholder for the build directory in what an entry records.
-const BUILD: &str = "\u{1}heli-build\u{1}";
+/// What the placeholders for the build directory, in what an entry records,
+/// have in common.
+const BUILD: &str = "\u{1}heli-build";
+
+/// The spellings of a path in what a compiler writes, each with the suffix
+/// of its placeholder: as it is; with each `\` doubled, in a JSON message
+/// and the variables in dep-info; and with each space escaped, in a
+/// dep-info rule. No placeholder holds another.
+const SPELLINGS: [&str; 3] = ["\u{1}", "-escaped\u{1}", "-make\u{1}"];
+
+/// `path` in each of the [`SPELLINGS`], in their order.
+fn spellings(path: &str) -> [String; 3] {
+    [
+        path.to_owned(),
+        json_escaped(path),
+        path.replace(' ', "\\ "),
+    ]
+}
+
+/// `text` with every spelling of the path `from` replaced by that spelling
+/// of `to`.
+fn rebased(text: &str, from: &str, to: &str) -> String {
+    spellings(from)
+        .iter()
+        .zip(spellings(to))
+        .fold(text.to_owned(), |text, (from, to)| text.replace(from, &to))
+}
 
 /// The version of an entry's layout and key. 2: an entry of a crate whose
 /// name starts with `lib` has its dep-info (version 1 lost it, and cargo
-/// never found such a crate fresh).
-const SCHEMA: u32 = 2;
+/// never found such a crate fresh). 3: an entry is named for its record and
+/// never replaced, several a key.
+const SCHEMA: u32 = 3;
+
+/// The directory, in [`DIR`], of the lists of the entries of each key of a
+/// shared crate.
+const VARIANTS: &str = ".variants";
 
 /// Whether this process is heli as cargo's `RUSTC_WRAPPER`: [`VAR`] set and
 /// a compiler to run (`rustc`, or `clippy-driver` as cargo's workspace
@@ -184,7 +382,19 @@ pub fn environment(
         return Vec::new();
     }
     let set = |name: &str| std::env::var_os(name).is_some_and(|value| !value.is_empty());
+    // `[pool] link_slots` is applied by heli's wrapper: without it the cap
+    // does not hold, which its user must be told. (A run nested in one of
+    // heli's inherits the wrapper and the slots, and is capped.)
+    let ignored = || {
+        if link_slots.is_some() && !set(LINK_SLOTS_VAR) {
+            eprintln!(
+                "cargo-heli: [pool] link_slots is not applied: a rustc wrapper is configured, \
+                 and heli's cannot take its place"
+            );
+        }
+    };
     if set("RUSTC_WRAPPER") || set("CARGO_BUILD_RUSTC_WRAPPER") {
+        ignored();
         return Vec::new();
     }
     let home = std::env::var_os("CARGO_HOME")
@@ -204,12 +414,13 @@ pub fn environment(
                 .and_then(toml::Value::as_table)
                 .is_some_and(|build| build.contains_key("rustc-wrapper"))
         });
+    if configured {
+        ignored();
+        return Vec::new();
+    }
     let Ok(program) = std::env::current_exe() else {
         return Vec::new();
     };
-    if configured {
-        return Vec::new();
-    }
     let mut variables = vec![("RUSTC_WRAPPER", program.into_os_string())];
     if config.shared_crates {
         variables.push((VAR, OsString::from("1")));
@@ -337,7 +548,6 @@ fn links(path: &Path) -> Option<u64> {
 pub fn main(args: Vec<OsString>) -> ! {
     let rustc = PathBuf::from(&args[1]);
     let rest: Vec<OsString> = args[2..].to_vec();
-    let _link_slot = is_heavy_link(&rest).then(acquire_link_slot).flatten();
     let shared = std::env::var_os(VAR).is_some_and(|value| value == "1");
     let code = if shared {
         match Compilation::of(&rest) {
@@ -370,7 +580,12 @@ fn is_heavy_link(args: &[OsString]) -> bool {
                 .split(',')
                 .any(|emitted| emitted.split('=').next() == Some("link"))
         });
-    if !emits_link {
+    // A probe (cargo asks `--print=file-names` with every `--crate-type`)
+    // writes nothing, whatever it names.
+    let probe = text
+        .iter()
+        .any(|arg| *arg == "--print" || arg.starts_with("--print="));
+    if !emits_link || probe {
         return false;
     }
     if text.contains(&"--test") {
@@ -381,34 +596,94 @@ fn is_heavy_link(args: &[OsString]) -> bool {
     })
 }
 
-/// Acquires one of `HELI_LINK_SLOTS` OS file locks in `HELI_LINK_DIR`,
-/// waiting until one is free; the OS releases the lock automatically when
-/// this process exits or is killed.
-fn acquire_link_slot() -> Option<File> {
+/// How long a wait for a link slot goes unsaid.
+const PATIENCE: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// The link slot the compiler run with `args` holds while it runs: none
+/// unless the run caps heavy links and `args` make one. It is taken around
+/// the compiler alone, after any lock on a shared crate's key: a hit links
+/// nothing, and a wait for another's compilation holds no slot.
+fn link_slot(args: &[OsString]) -> Option<File> {
+    if !is_heavy_link(args) {
+        return None;
+    }
     let slots: u32 = std::env::var(LINK_SLOTS_VAR).ok()?.parse().ok()?;
     if slots == 0 {
         return None;
     }
     let dir = PathBuf::from(std::env::var_os(LINK_DIR_VAR)?);
-    fs::create_dir_all(&dir).ok()?;
-    let start = (std::process::id() as u32) % slots;
+    let name = args
+        .iter()
+        .position(|arg| arg == "--crate-name")
+        .and_then(|at| args.get(at + 1))
+        .map_or_else(
+            || "a crate".to_owned(),
+            |name| name.to_string_lossy().into_owned(),
+        );
+    let holder = format!("{name} (pid {})", std::process::id());
+    // Said on stderr, which cargo passes on.
+    let waiting = |holders: &[String]| {
+        eprintln!(
+            "cargo-heli: {name} waits to link: all {slots} link slots ([pool] link_slots) are \
+             held, by {}",
+            holders.join(", ")
+        );
+    };
+    match acquire_link_slot(&dir, slots, &holder, PATIENCE, waiting) {
+        Ok(slot) => Some(slot),
+        Err(error) => {
+            eprintln!(
+                "cargo-heli: [pool] link_slots is not applied to {name}: cannot lock a slot in \
+                 {}: {error}",
+                dir.display()
+            );
+            None
+        }
+    }
+}
+
+/// Acquires one of the `slots` OS file locks in `dir`, waiting until one is
+/// free; the OS releases the lock automatically when this process exits or
+/// is killed. `holder` is written beside the slot taken; after `patience`,
+/// `waiting` is told once who holds them.
+fn acquire_link_slot(
+    dir: &Path,
+    slots: u32,
+    holder: &str,
+    patience: std::time::Duration,
+    mut waiting: impl FnMut(&[String]),
+) -> std::io::Result<File> {
+    fs::create_dir_all(dir)?;
+    let start = std::process::id() % slots;
+    let named = |slot: u32| dir.join(format!("slot-{slot}.holder"));
+    let since = std::time::Instant::now();
+    let mut said = false;
     loop {
         for offset in 0..slots {
             let slot = (start + offset) % slots;
-            let path = dir.join(format!("slot-{slot}.lock"));
-            let Ok(file) = File::options()
+            let file = File::options()
                 .create(true)
                 .truncate(false)
                 .write(true)
-                .open(&path)
-            else {
-                return None;
-            };
+                .open(dir.join(format!("slot-{slot}.lock")))?;
             match file.try_lock() {
-                Ok(()) => return Some(file),
+                Ok(()) => {
+                    // Only to be read by those who wait.
+                    let _ = fs::write(named(slot), holder);
+                    return Ok(file);
+                }
                 Err(fs::TryLockError::WouldBlock) => {}
-                Err(fs::TryLockError::Error(_)) => return None,
+                Err(fs::TryLockError::Error(error)) => return Err(error),
             }
+        }
+        if !said && since.elapsed() >= patience {
+            said = true;
+            let holders: Vec<String> = (0..slots)
+                .map(|slot| {
+                    fs::read_to_string(named(slot)).unwrap_or_else(|_| "unknown".to_owned())
+                })
+                .collect();
+            waiting(&holders);
         }
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
@@ -420,13 +695,82 @@ fn acquire_link_slot() -> Option<File> {
 /// (#147).
 fn plain(rustc: &Path, args: &[OsString]) -> i32 {
     unlink_shared_outputs(args);
-    match Command::new(rustc).args(args).status() {
+    let _slot = link_slot(args);
+    match passed_through(rustc, args) {
         Ok(status) => code(status),
         Err(error) => {
             eprintln!("cargo-heli: cannot run {}: {error}", rustc.display());
             1
         }
     }
+}
+
+/// Runs the compiler with its output where cargo reads it. Where it is
+/// compiled against other crates, what it says on stderr goes through here,
+/// to tell a damaged one of them (`report_damage`).
+fn passed_through(rustc: &Path, args: &[OsString]) -> std::io::Result<ExitStatus> {
+    let mut command = Command::new(rustc);
+    command.args(args);
+    if externs(args).is_empty() {
+        return command.status();
+    }
+    let mut child = command.stderr(Stdio::piped()).spawn()?;
+    let mut damaged = false;
+    if let Some(stderr) = child.stderr.take() {
+        let mut reader = BufReader::new(stderr);
+        let mut out = std::io::stderr();
+        let mut line = Vec::new();
+        while reader
+            .read_until(b'\n', &mut line)
+            .is_ok_and(|read| read > 0)
+        {
+            damaged |= names_damage(&line);
+            let _ = out.write_all(&line);
+            line.clear();
+        }
+    }
+    let status = child.wait()?;
+    if damaged && !status.success() {
+        report_damage(args);
+    }
+    Ok(status)
+}
+
+/// Whether the compiler's line says a crate file it was given is damaged:
+/// E0786 (invalid metadata files), or a stub where metadata was expected
+/// (#147).
+fn names_damage(line: &[u8]) -> bool {
+    holds(line, b"E0786") || holds(line, b"only metadata stub")
+}
+
+/// What is known of each crate file the compilation `args` was given, for
+/// the report of a damaged one (#147): the next build may write them anew.
+fn damage_report(args: &[OsString]) -> String {
+    let wrapper = if std::env::var_os(VAR).is_some_and(|value| value == "1") {
+        "shared_crates is on"
+    } else {
+        "shared_crates is off"
+    };
+    let mut report = format!(
+        "cargo-heli: rustc found a damaged crate file (heli is its wrapper, {wrapper}). \
+         Please report this with these lines in vanyastaff/heli:\n"
+    );
+    for path in externs(args) {
+        let size = fs::metadata(&path).map_or_else(
+            |error| error.to_string(),
+            |meta| format!("{} bytes", meta.len()),
+        );
+        let links = links(&path).map_or_else(|| "?".to_owned(), |links| links.to_string());
+        report.push_str(&format!(
+            "cargo-heli:   {}: {size}, {links} link(s)\n",
+            path.display()
+        ));
+    }
+    report
+}
+
+fn report_damage(args: &[OsString]) {
+    let _ = std::io::stderr().write_all(damage_report(args).as_bytes());
 }
 
 /// Removes any output of the crate named in `args` in `--out-dir` that has
@@ -485,8 +829,10 @@ fn code(status: ExitStatus) -> i32 {
 /// what it likes without telling anyone, in any directory of the
 /// workspace, so nothing less than the same sources everywhere makes two
 /// compilations the same. A crate that compiles its own directory in
-/// (`env!("CARGO_MANIFEST_DIR")`, for the files its tests read) is not
-/// shared: the path is another worktree's.
+/// (`env!("CARGO_MANIFEST_DIR")`, for the files its tests read, or a
+/// literal a proc-macro wrote of it) is not shared: the path is another
+/// worktree's. Its compiler is told to write the directory as `.` where it
+/// records it of its own accord.
 #[derive(Debug)]
 struct Compilation {
     crate_name: String,
@@ -599,28 +945,65 @@ impl Compilation {
     /// Compiles, or links what an entry holds; the compiler's exit code.
     fn run(&self, rustc: &Path, args: &[OsString]) -> i32 {
         let Some(key) = self.key(rustc, args) else {
+            self.note("unshared", "its key cannot be told");
             return plain(rustc, args);
         };
-        let entry = self.crates.join(&key[..2]).join(&key[2..]);
-        if let Some(code) = self.hit(&entry, args) {
+        let index = self.crates.join(VARIANTS).join(&key);
+        if let Ok(code) = self.any_hit(&index, args) {
             return code;
         }
         // One compilation of a key at a time: a second waits, then hits.
-        let lock = fs::create_dir_all(self.crates.join(".locks"))
-            .and_then(|()| {
-                File::options()
-                    .create(true)
-                    .truncate(false)
-                    .write(true)
-                    .open(self.crates.join(".locks").join(&key))
-            })
-            .and_then(|file| file.lock().map(|()| file));
-        if lock.is_ok()
-            && let Some(code) = self.hit(&entry, args)
-        {
-            return code;
+        let lock = lock_key(&self.crates, &key);
+        let missed = match self.locked_hit(&lock, &index, args) {
+            Ok(code) => return code,
+            Err(why) => why,
+        };
+        self.note("miss", &missed);
+        self.miss(rustc, args, &key)
+    }
+
+    /// Links what one of the entries `index` lists holds, the newest that
+    /// holds this compilation still; else why the newest of them does not.
+    fn any_hit(&self, index: &Path, args: &[OsString]) -> Result<i32, String> {
+        let mut why = None;
+        for entry in variants(&self.crates, index).iter().rev() {
+            match self.hit(entry, args) {
+                Ok(code) => {
+                    self.note("hit", "");
+                    return Ok(code);
+                }
+                Err(reason) => why = why.or(Some(reason)),
+            }
         }
-        self.miss(rustc, args, &entry)
+        Err(why.unwrap_or_else(|| "no entry".to_owned()))
+    }
+
+    /// [`Self::any_hit`] under the key's `lock`, and only with it: a hit
+    /// places its files and says its messages as it goes.
+    fn locked_hit(
+        &self,
+        lock: &std::io::Result<File>,
+        index: &Path,
+        args: &[OsString],
+    ) -> Result<i32, String> {
+        match lock {
+            Ok(_) => self.any_hit(index, args),
+            Err(error) => Err(format!("no lock for its key: {error}")),
+        }
+    }
+
+    /// [`note`]s what was done with this crate, and why.
+    fn note(&self, what: &str, why: &str) {
+        note(&self.crates, what, &self.crate_name, why);
+    }
+
+    /// Puts `from` at `to`, noting where it could only be copied.
+    fn place(&self, from: &Path, to: &Path) -> std::io::Result<()> {
+        remove(to);
+        if !link(from, to)? {
+            self.note("copy", &format!("{} cannot be hard-linked", to.display()));
+        }
+        Ok(())
     }
 
     /// The key of the compilation `args` with `rustc`, when it can be told.
@@ -646,6 +1029,12 @@ impl Compilation {
         // crate to the compiler.
         for path in externs(args) {
             field("extern", digest_of(&path)?.as_bytes());
+        }
+        // The static libraries bundled into what it writes, which rustc's
+        // dep-info does not name.
+        for (path, digest) in static_libraries(args)? {
+            field("native", self.placeheld(&path).as_bytes());
+            field("digest", digest.as_bytes());
         }
         let mut vars: Vec<(String, String)> = std::env::vars_os()
             .filter_map(|(name, value)| Some((name.into_string().ok()?, value.into_string().ok()?)))
@@ -679,24 +1068,41 @@ impl Compilation {
         Some(hasher.finalize().to_hex().to_string())
     }
 
+    /// The paths that differ from one build directory to the next, each
+    /// with what its placeholders have in common: the build directory and,
+    /// for a workspace's own crate, the workspace's.
+    fn moving(&self) -> impl Iterator<Item = (&str, &'static str)> {
+        let workspace = self.local.as_ref().and_then(|local| local.root.to_str());
+        [(self.build.to_str(), BUILD), (workspace, WORKSPACE)]
+            .into_iter()
+            .filter_map(|(path, name)| Some((path?, name)))
+    }
+
     /// `text` with the build directory replaced by its placeholder, and
-    /// for a workspace's own crate the workspace's directory by its.
+    /// for a workspace's own crate the workspace's directory by its, in
+    /// every spelling.
     fn placeheld(&self, text: &str) -> String {
-        let text = text.replace(self.build.to_str().unwrap_or("\u{0}"), BUILD);
-        match self.local.as_ref().and_then(|local| local.root.to_str()) {
-            Some(root) => text.replace(root, WORKSPACE),
-            None => text,
-        }
+        self.moving().fold(text.to_owned(), |text, (path, name)| {
+            spellings(path)
+                .iter()
+                .zip(SPELLINGS)
+                .fold(text, |text, (path, suffix)| {
+                    text.replace(path, &format!("{name}{suffix}"))
+                })
+        })
     }
 
     /// `text` with the placeholders replaced by the build directory and
     /// the workspace's.
     fn placed(&self, text: &str) -> String {
-        let text = text.replace(BUILD, &self.build.to_string_lossy());
-        match &self.local {
-            Some(local) => text.replace(WORKSPACE, &local.root.to_string_lossy()),
-            None => text,
-        }
+        self.moving().fold(text.to_owned(), |text, (path, name)| {
+            spellings(path)
+                .iter()
+                .zip(SPELLINGS)
+                .fold(text, |text, (path, suffix)| {
+                    text.replace(&format!("{name}{suffix}"), path)
+                })
+        })
     }
 
     /// Links what `entry` holds into the output directory, when it holds
@@ -710,16 +1116,21 @@ impl Compilation {
     /// the script, gets the entry's time; a dependency (`--extern`) newer
     /// than the entry (built here after the entry was) makes the files
     /// copies of their own, dated now.
-    fn hit(&self, entry: &Path, args: &[OsString]) -> Option<i32> {
-        let meta: Meta = serde_json::from_slice(&fs::read(entry.join("meta.json")).ok()?).ok()?;
-        if meta.schema != SCHEMA || !self.still(&meta) {
-            return None;
+    fn hit(&self, entry: &Path, args: &[OsString]) -> Result<i32, String> {
+        let meta: Meta = fs::read(entry.join("meta.json"))
+            .ok()
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .filter(|meta: &Meta| meta.schema == SCHEMA)
+            .ok_or("an entry has no record")?;
+        if let Some(changed) = self.changed(&meta) {
+            return Err(changed);
         }
         let files = entry.join("files");
         if !intact(&files, &meta) {
-            return None;
+            return Err("an entry's files are not whole".to_owned());
         }
-        let built = entry_time(&files, &meta.files)?;
+        let built = entry_time(&files, &meta.files).ok_or("an entry has no files")?;
+        let failed = |error: std::io::Error| format!("cannot take an entry's files: {error}");
         let newer = externs(args)
             .iter()
             .filter_map(|path| modified(path))
@@ -733,7 +1144,7 @@ impl Compilation {
                 .write(true)
                 .open(&output)
                 .and_then(|file| file.set_modified(built))
-                .ok()?;
+                .map_err(failed)?;
         }
         for name in &meta.files {
             let to = self.out_dir.join(name);
@@ -743,15 +1154,14 @@ impl Compilation {
                 } else {
                     built
                 };
-                copy_atomic(&files.join(name), &to, Some(time)).ok()?;
+                copy_atomic(&files.join(name), &to, Some(time)).map_err(failed)?;
             } else {
-                remove(&to);
-                link(&files.join(name), &to).ok()?;
+                self.place(&files.join(name), &to).map_err(failed)?;
             }
         }
         if let Some((name, text)) = &meta.dep_info {
             let to = self.out_dir.join(name);
-            write_atomic(&to, self.placed(text).as_bytes()).ok()?;
+            write_atomic(&to, self.placed(text).as_bytes()).map_err(failed)?;
         }
         let mut stderr = std::io::stderr().lock();
         for line in &meta.messages {
@@ -760,7 +1170,7 @@ impl Compilation {
         // Its last use, for eviction.
         let _ = File::create(entry.join("used"));
         self.stand_in();
-        Some(0)
+        Ok(0)
     }
 
     /// Where the runs of build scripts are shared, leaves a build script's
@@ -784,38 +1194,49 @@ impl Compilation {
             return;
         };
         remove(&program);
-        if fs::rename(&cargo_runs, &program).is_err() {
+        if crate::scripts::mark_own(&self.out_dir, self.local.is_some()).is_err()
+            || fs::rename(&cargo_runs, &program).is_err()
+        {
             return;
         }
         let stood_in = std::env::current_exe()
             .and_then(|heli| fs::copy(heli, &cargo_runs))
             .and_then(|_| File::options().write(true).open(&cargo_runs))
             .and_then(|file| file.set_modified(written));
-        if stood_in.is_err() {
+        if let Err(error) = stood_in {
+            self.note(
+                "script-unshared",
+                &format!("heli cannot stand in for it: {error}"),
+            );
             remove(&cargo_runs);
             let _ = fs::rename(&program, &cargo_runs);
         }
     }
 
-    /// Whether the variables and files `meta` recorded are as they were.
-    fn still(&self, meta: &Meta) -> bool {
-        meta.env.iter().all(|(name, value)| {
-            std::env::var(name).ok() == value.as_deref().map(|value| self.placed(value))
-        }) && meta.read.iter().all(|(path, digest)| {
-            digest_of(Path::new(&self.placed(path))).as_deref() == Some(digest.as_str())
+    /// The first variable or file `meta` recorded that is not as it was.
+    fn changed(&self, meta: &Meta) -> Option<String> {
+        let variable = meta.env.iter().find(|(name, value)| {
+            std::env::var(name).ok() != value.as_deref().map(|value| self.placed(value))
+        });
+        if let Some((name, _)) = variable {
+            return Some(format!("the variable {name} differs"));
+        }
+        meta.read.iter().find_map(|(path, digest)| {
+            let path = self.placed(path);
+            (digest_of(Path::new(&path)).as_deref() != Some(digest.as_str()))
+                .then(|| format!("the file {path} differs"))
         })
     }
 
     /// Compiles into a staging directory, links its files into the output
     /// directory, and publishes it as `entry`; the compiler's exit code.
-    fn miss(&self, rustc: &Path, args: &[OsString], entry: &Path) -> i32 {
-        let staging = self.crates.join(".staging").join(format!(
-            "{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(0, |since| since.as_nanos())
-        ));
+    fn miss(&self, rustc: &Path, args: &[OsString], key: &str) -> i32 {
+        // Removed, unless published, when this is dropped; what a killed
+        // compilation leaves, `sweep` takes.
+        let Ok(held) = Staging::new(&self.crates) else {
+            return plain(rustc, args);
+        };
+        let staging = held.dir.as_path();
         let files = staging.join("files");
         if fs::create_dir_all(&files).is_err() {
             return plain(rustc, args);
@@ -824,9 +1245,20 @@ impl Compilation {
         if let Some(at) = staged.iter().position(|arg| arg == "--out-dir") {
             staged[at + 1] = files.clone().into_os_string();
         }
+        // What rustc records of the workspace's directory for a debugger
+        // and `file!` is made relative: another worktree links it. (After
+        // cargo's own arguments, and no part of the key: a flag of the
+        // user's own for the same prefix gives way to it.)
+        if let Some(local) = &self.local {
+            let mut remap = OsString::from("--remap-path-prefix=");
+            remap.push(&local.root);
+            remap.push("=.");
+            staged.push(remap);
+        }
         for name in self.outputs(&self.out_dir) {
             remove(&self.out_dir.join(name));
         }
+        let slot = link_slot(args);
         let child = Command::new(rustc)
             .args(&staged)
             .stderr(Stdio::piped())
@@ -835,7 +1267,6 @@ impl Compilation {
             Ok(child) => child,
             Err(error) => {
                 eprintln!("cargo-heli: cannot run {}: {error}", rustc.display());
-                let _ = fs::remove_dir_all(&staging);
                 return 1;
             }
         };
@@ -843,15 +1274,13 @@ impl Compilation {
         let out_text = self.out_dir.to_string_lossy().into_owned();
         let mut messages = Vec::new();
         let mut linked: Vec<OsString> = Vec::new();
+        let mut damaged = false;
         if let Some(stderr) = child.stderr.take() {
             let mut out = std::io::stderr();
             for line in BufReader::new(stderr).lines() {
                 let Ok(line) = line else { break };
-                // Messages name files where cargo looks for them; JSON
-                // escapes a path's backslashes.
-                let line = line
-                    .replace(&files_text, &out_text)
-                    .replace(&json_escaped(&files_text), &json_escaped(&out_text));
+                // Messages name files where cargo looks for them.
+                let line = rebased(&line, &files_text, &out_text);
                 if let Some(name) = artifact(&line)
                     && Path::new(&name).extension() != Some(OsStr::new("d"))
                 {
@@ -863,31 +1292,31 @@ impl Compilation {
                     let placed = if self.check {
                         copy_atomic(&from, &to, None)
                     } else {
-                        remove(&to);
-                        link(&from, &to)
+                        self.place(&from, &to)
                     };
                     if placed.is_ok() {
                         linked.push(name);
                     }
                 }
+                damaged |= names_damage(line.as_bytes());
                 let _ = writeln!(out, "{line}");
                 messages.push(self.placeheld(&line));
             }
         }
-        let status = match child.wait() {
-            Ok(status) => status,
-            Err(_) => {
-                let _ = fs::remove_dir_all(&staging);
-                return 1;
-            }
+        let Ok(status) = child.wait() else {
+            return 1;
         };
+        drop(slot);
         if !status.success() {
-            let _ = fs::remove_dir_all(&staging);
+            if damaged {
+                report_damage(args);
+            }
             return code(status);
         }
-        let code = match self.publish(&staging, &files, &linked, messages, entry) {
+        let code = match self.publish(staging, &files, &linked, messages, key) {
             Ok(()) => 0,
             Err(error) => {
+                self.note("unpublished", &error.to_string());
                 eprintln!(
                     "cargo-heli: cannot keep {} shared: {error}",
                     self.crate_name
@@ -897,11 +1326,9 @@ impl Compilation {
                 for name in self.outputs(&files) {
                     let to = self.out_dir.join(&name);
                     if !to.exists() && copy_atomic(&files.join(&name), &to, None).is_err() {
-                        let _ = fs::remove_dir_all(&staging);
                         return 1;
                     }
                 }
-                let _ = fs::remove_dir_all(&staging);
                 0
             }
         };
@@ -910,15 +1337,15 @@ impl Compilation {
     }
 
     /// Links the staged files that are not yet into the output directory,
-    /// writes the dep-info there, records the entry and renames the staging
-    /// directory into place.
+    /// writes the dep-info there, records the entry and publishes the
+    /// staging directory as one of `key`'s.
     fn publish(
         &self,
         staging: &Path,
         files: &Path,
         linked: &[OsString],
         messages: Vec<String>,
-        entry: &Path,
+        key: &str,
     ) -> std::io::Result<()> {
         let mut names = Vec::new();
         let mut sizes = Vec::new();
@@ -927,9 +1354,10 @@ impl Compilation {
             let from = files.join(&name);
             let to = self.out_dir.join(&name);
             if Path::new(&name).extension() == Some(OsStr::new("d")) {
-                let text = fs::read_to_string(&from)?.replace(
-                    files.to_string_lossy().as_ref(),
-                    self.out_dir.to_string_lossy().as_ref(),
+                let text = rebased(
+                    &fs::read_to_string(&from)?,
+                    &files.to_string_lossy(),
+                    &self.out_dir.to_string_lossy(),
                 );
                 write_atomic(&to, text.as_bytes())?;
                 fs::remove_file(&from)?;
@@ -940,8 +1368,7 @@ impl Compilation {
                 if self.check {
                     copy_atomic(&from, &to, None)?;
                 } else {
-                    remove(&to);
-                    link(&from, &to)?;
+                    self.place(&from, &to)?;
                 }
             }
             sizes.push(fs::metadata(&from)?.len());
@@ -961,8 +1388,17 @@ impl Compilation {
                     value
                         .as_deref()
                         .is_some_and(|value| value.contains(WORKSPACE))
-                }));
-        if own {
+                })
+                || self.compiled_in(files, &names)?);
+        let why = if own {
+            Some("it holds its worktree's path, or what it read is gone")
+        } else {
+            // What it read without telling is as it was when it compiled:
+            // the key says how it was when the run was keyed.
+            self.local.as_ref().and_then(Members::unpublishable)
+        };
+        if let Some(why) = why {
+            self.note("unshared", why);
             return fs::remove_dir_all(staging);
         }
         let meta = Meta {
@@ -975,29 +1411,44 @@ impl Compilation {
             env,
             read,
         };
-        fs::write(
-            staging.join("meta.json"),
-            serde_json::to_vec(&meta).map_err(std::io::Error::other)?,
-        )?;
+        let record = serde_json::to_vec(&meta).map_err(std::io::Error::other)?;
+        fs::write(staging.join("meta.json"), &record)?;
         File::create(staging.join("used"))?;
-        if let Some(parent) = entry.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        if fs::rename(staging, entry).is_err() {
-            // An existing entry here was rejected by `hit()` (stale inputs
-            // or corrupt files) while we hold the per-key lock: move it
-            // aside and replace it.
-            let aside = entry.with_extension(format!("stale-{}", unique_suffix()));
-            if fs::rename(entry, &aside).is_ok() {
-                let _ = fs::remove_dir_all(&aside);
-                if fs::rename(staging, entry).is_err() {
-                    fs::remove_dir_all(staging)?;
-                }
-            } else {
-                fs::remove_dir_all(staging)?;
+        publish_variant(
+            &self.crates,
+            &self.crates.join(VARIANTS).join(key),
+            key,
+            &record,
+            staging,
+            |entry| intact(&entry.join("files"), &meta),
+        )
+    }
+
+    /// Whether a file of `names` in `files`, of one of the workspace's own
+    /// crates, holds the workspace's directory: a proc-macro that reads
+    /// `CARGO_MANIFEST_DIR` as it runs and writes it as a literal leaves
+    /// no `env-dep` line. The linker's by-products (`.pdb`, `.exp`) are not
+    /// looked at: it records there where it ran, which no program reads.
+    fn compiled_in(&self, files: &Path, names: &[String]) -> std::io::Result<bool> {
+        let Some(root) = self.local.as_ref().and_then(|local| local.root.to_str()) else {
+            return Ok(false);
+        };
+        let slashed = root.replace('\\', "/");
+        let [plain, escaped, _] = spellings(root);
+        for name in names {
+            let extension = Path::new(name).extension();
+            if extension.is_some_and(|extension| extension == "pdb" || extension == "exp") {
+                continue;
+            }
+            let bytes = fs::read(files.join(name))?;
+            if [&plain, &escaped, &slashed]
+                .iter()
+                .any(|path| holds(&bytes, path.as_bytes()))
+            {
+                return Ok(true);
             }
         }
-        Ok(())
+        Ok(false)
     }
 
     /// The variables and files a compilation read, from its dep-info: each
@@ -1105,6 +1556,260 @@ struct Meta {
     /// The files it read outside the registry's sources, placeheld, each
     /// with its digest.
     read: Vec<(String, String)>,
+}
+
+/// A directory of [`STAGING`] in which an entry is made, its own while this
+/// lives: a lock file beside it is held, which the OS lets go when the
+/// process exits or is killed, and [`sweep`] takes what is left then.
+pub(crate) struct Staging {
+    pub(crate) dir: PathBuf,
+    lock: PathBuf,
+    _held: File,
+}
+
+impl Staging {
+    pub(crate) fn new(crates: &Path) -> std::io::Result<Self> {
+        let parent = crates.join(STAGING);
+        fs::create_dir_all(&parent)?;
+        // A process id is used again: the time tells its staging apart.
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |since| since.as_nanos());
+        let name = format!("{}-{now}", unique_suffix());
+        let lock = parent.join(format!("{name}.lock"));
+        let held = File::create_new(&lock)?;
+        held.lock()?;
+        // Made once the lock is held: a directory without its lock held is
+        // no one's.
+        let dir = parent.join(name);
+        fs::create_dir(&dir)?;
+        Ok(Self {
+            dir,
+            lock,
+            _held: held,
+        })
+    }
+}
+
+impl Drop for Staging {
+    fn drop(&mut self) {
+        // Renamed away where it was published.
+        let _ = fs::remove_dir_all(&self.dir);
+        remove(&self.lock);
+    }
+}
+
+/// How old what no lock speaks for must be before [`sweep`] takes it: a
+/// staging directory of a heli that took no lock, or one that is being made
+/// this moment.
+const LEFTOVER: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
+
+/// Removes from the `.crates/` of `store` what no entry is made of and
+/// nothing accounts for: what killed compilations and build-script runs
+/// left in [`STAGING`], entries without a record, the lists of keys that
+/// have no entry left, and old locks of keys without a list. `gc` and the daemon's eviction call it.
+pub fn sweep(store: &Path) {
+    let crates = store.join(DIR);
+    let old = |path: &Path| {
+        modified(path)
+            .and_then(|time| time.elapsed().ok())
+            .is_some_and(|age| age > LEFTOVER)
+    };
+    let listed = |dir: &Path| -> Vec<PathBuf> {
+        fs::read_dir(dir)
+            .map(|entries| {
+                entries
+                    .filter_map(Result::ok)
+                    .map(|entry| entry.path())
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    // Its lock, when no process holds it.
+    let free = |lock: &Path| -> Option<File> {
+        let file = File::options().write(true).open(lock).ok()?;
+        file.try_lock().ok()?;
+        Some(file)
+    };
+    for path in listed(&crates.join(STAGING)) {
+        let lock = path.with_extension("lock");
+        if path.is_dir() {
+            let name = path.file_name().unwrap_or_default().to_string_lossy();
+            let held = lock.is_file().then(|| free(&lock));
+            let abandoned = name.starts_with(DISCARDED)
+                || match &held {
+                    Some(free) => free.is_some(),
+                    None => old(&path),
+                };
+            if abandoned && fs::remove_dir_all(&path).is_ok() {
+                remove(&lock);
+            }
+        } else if !path.with_extension("").is_dir() && old(&path) && free(&path).is_some() {
+            remove(&path);
+        }
+    }
+    for outer in listed(&crates) {
+        if outer.file_name().is_none_or(|name| name.len() != 2) {
+            continue;
+        }
+        for entry in listed(&outer) {
+            // Without its record an entry is never used, listed or evicted.
+            // (A `.stale-` one is what an earlier heli moved aside.)
+            if entry.is_dir() && !entry.join("meta.json").is_file() && old(&entry)
+                || entry
+                    .extension()
+                    .is_some_and(|extension| extension.to_string_lossy().starts_with(DISCARDED))
+            {
+                let _ = fs::remove_dir_all(&entry);
+            }
+        }
+    }
+    for lists in [VARIANTS, crate::scripts::INDEX] {
+        for index in listed(&crates.join(lists)) {
+            let gone = || {
+                !variants(&crates, &index)
+                    .iter()
+                    .any(|entry| entry.join("meta.json").is_file())
+            };
+            let Some(key) = index.file_name() else {
+                continue;
+            };
+            // Under the key's lock: a compilation may be listing an entry.
+            if gone() && free(&crates.join(".locks").join(key)).is_some_and(|_held| gone()) {
+                remove(&index);
+            }
+        }
+    }
+    // The lock of a key that has had no entry for a while. (One who opened
+    // it before it went locks a file of its own: two compile the key at
+    // once, which publishing allows.)
+    for path in listed(&crates.join(".locks")) {
+        let listed = path.file_name().is_none_or(|key| {
+            [VARIANTS, crate::scripts::INDEX]
+                .iter()
+                .any(|lists| crates.join(lists).join(key).is_file())
+        });
+        if !listed
+            && old(&path)
+            && let Some(_held) = free(&path)
+        {
+            remove(&path);
+        }
+    }
+}
+
+/// The entries `index` lists, newest last: each is an entry of the shared
+/// crates, `<crates>/<2 hex>/<hex>`.
+pub(crate) fn variants(crates: &Path, index: &Path) -> Vec<PathBuf> {
+    fs::read_to_string(index)
+        .unwrap_or_default()
+        .lines()
+        .filter(|line| line.len() > 2 && line.bytes().all(|byte| byte.is_ascii_hexdigit()))
+        .map(|line| crates.join(&line[..2]).join(&line[2..]))
+        .collect()
+}
+
+/// Adds a line to the [`LOG`] in `crates`: what was done with the crate or
+/// build script of the package `name`, and why. A line that cannot be
+/// written is lost.
+pub(crate) fn note(crates: &Path, what: &str, name: &str, why: &str) {
+    let log = crates.join(LOG);
+    if fs::metadata(&log).is_ok_and(|meta| meta.len() >= LOG_LIMIT) {
+        let _ = fs::rename(&log, log.with_extension("1"));
+    }
+    let now = crate::clock::unix_seconds(std::time::SystemTime::now());
+    let why = why.replace(['\n', '\r'], " ");
+    let line = format!("{now} {what} {name} {why}\n");
+    // One write of a line, appended: lines of concurrent compilers do not
+    // mix.
+    let _ = fs::create_dir_all(crates).and_then(|()| {
+        File::options()
+            .create(true)
+            .append(true)
+            .open(&log)?
+            .write_all(line.as_bytes())
+    });
+}
+
+/// The lock of `key`, held while the returned file is open: one
+/// compilation, or one run of a build script, of a key at a time.
+pub(crate) fn lock_key(crates: &Path, key: &str) -> std::io::Result<File> {
+    let locks = crates.join(".locks");
+    fs::create_dir_all(&locks)?;
+    let file = File::options()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(locks.join(key))?;
+    file.lock()?;
+    Ok(file)
+}
+
+/// Publishes `staging` as the entry of `key` that records `record`, and
+/// lists it in `index`.
+///
+/// A published entry never changes: a reader that has checked one links
+/// what it checked, whatever is published meanwhile. So compilations of one
+/// key that read different things, which have different records, are
+/// entries side by side. Where the entry of this record is there already,
+/// it stays, unless `sound` says its files are not whole: that one is moved
+/// aside and this one takes its place.
+pub(crate) fn publish_variant(
+    crates: &Path,
+    index: &Path,
+    key: &str,
+    record: &[u8],
+    staging: &Path,
+    sound: impl Fn(&Path) -> bool,
+) -> std::io::Result<()> {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(key.as_bytes());
+    hasher.update(record);
+    let name = hasher.finalize().to_hex().to_string();
+    let entry = crates.join(&name[..2]).join(&name[2..]);
+    if let Some(parent) = entry.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    if fs::rename(staging, &entry).is_err() {
+        if sound(&entry) {
+            fs::remove_dir_all(staging)?;
+        } else {
+            discard(crates, &entry)?;
+            fs::rename(staging, &entry)?;
+        }
+    }
+    // Listed with the entries still there: eviction takes them, and knows
+    // nothing of this list.
+    let mut listed: Vec<String> = variants(crates, index)
+        .iter()
+        .filter(|entry| entry.join("meta.json").is_file())
+        .filter_map(|entry| {
+            let outer = entry.parent()?.file_name()?.to_str()?;
+            Some(format!("{outer}{}", entry.file_name()?.to_str()?))
+        })
+        .filter(|listed| *listed != name)
+        .collect();
+    listed.push(name);
+    if let Some(parent) = index.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    write_atomic(index, (listed.join("\n") + "\n").as_bytes())
+}
+
+/// Moves the broken entry `entry` into the staging directory and deletes it
+/// there; what cannot be deleted now [`sweep`] takes.
+fn discard(crates: &Path, entry: &Path) -> std::io::Result<()> {
+    let staging = crates.join(STAGING);
+    fs::create_dir_all(&staging)?;
+    let aside = staging.join(format!("{DISCARDED}{}", unique_suffix()));
+    fs::rename(entry, &aside)?;
+    if let Err(error) = fs::remove_dir_all(&aside) {
+        eprintln!(
+            "cargo-heli: cannot delete {} yet, `gc` will: {error}",
+            aside.display()
+        );
+    }
+    Ok(())
 }
 
 /// Whether every file `meta` names exists in `files` with its recorded
@@ -1216,10 +1921,6 @@ pub(crate) fn digest_of(path: &Path) -> Option<String> {
     Some(hasher.finalize().to_hex().to_string())
 }
 
-pub(crate) fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
-}
-
 /// `text` as it appears inside a JSON string.
 fn json_escaped(text: &str) -> String {
     let quoted = serde_json::to_string(text).unwrap_or_default();
@@ -1260,29 +1961,103 @@ fn externs(args: &[OsString]) -> Vec<PathBuf> {
         .collect()
 }
 
+/// Whether `needle`, which is not empty, is in `bytes`.
+fn holds(bytes: &[u8], needle: &[u8]) -> bool {
+    needle.first().is_some_and(|first| {
+        bytes
+            .iter()
+            .enumerate()
+            .any(|(at, byte)| byte == first && bytes[at..].starts_with(needle))
+    })
+}
+
+/// The files the `-l static=` libraries of `args` may be, in every `-L`
+/// directory rustc searches for them, each with its digest. `None` when one
+/// is in none of them: the compiler may find it where nothing here looks,
+/// so the compilation is not one to share.
+fn static_libraries(args: &[OsString]) -> Option<Vec<(String, String)>> {
+    // `-l X` and `-lX`.
+    let values = |flag: &'static str| {
+        args.iter().enumerate().filter_map(move |(at, arg)| {
+            let rest = arg.to_str()?.strip_prefix(flag)?;
+            if rest.is_empty() {
+                args.get(at + 1)?.to_str()
+            } else {
+                Some(rest)
+            }
+        })
+    };
+    let dirs: Vec<&Path> = values("-L")
+        .filter_map(|search| match search.split_once('=') {
+            Some(("native" | "all", dir)) => Some(dir),
+            // Where rustc looks for crates and frameworks.
+            Some(("dependency" | "crate" | "framework", _)) => None,
+            _ => Some(search),
+        })
+        .map(Path::new)
+        .collect();
+    let mut found = Vec::new();
+    // `[KIND[:MODIFIERS]=]NAME[:RENAME]`
+    for library in values("-l") {
+        let Some((kind, name)) = library.split_once('=') else {
+            continue;
+        };
+        let (kind, modifiers) = kind.split_once(':').unwrap_or((kind, ""));
+        if kind != "static" {
+            continue;
+        }
+        let files = if modifiers.split(',').any(|one| one == "+verbatim") {
+            vec![name.split(':').next()?.to_owned()]
+        } else {
+            let name = name.split(':').next()?;
+            vec![
+                format!("lib{name}.a"),
+                format!("{name}.lib"),
+                format!("lib{name}.lib"),
+            ]
+        };
+        let before = found.len();
+        for dir in &dirs {
+            for file in &files {
+                let path = dir.join(file);
+                if path.is_file() {
+                    found.push((path.to_string_lossy().into_owned(), digest_of(&path)?));
+                }
+            }
+        }
+        if found.len() == before {
+            return None;
+        }
+    }
+    Some(found)
+}
+
 /// Removes the file at `path`, if there is one: what is written there next
 /// never goes through a link into an entry.
 fn remove(path: &Path) {
     let _ = fs::remove_file(path);
 }
 
-/// Links `to` to the file `from` (a hard link: one copy on the volume).
-/// A hardlink, or an atomic copy where the volume has none (or the entry is
+/// Links `to` to the file `from` (a hard link: one copy on the volume), or
+/// copies it atomically where the volume has no hard links (or the entry is
 /// on another one): sharing saves the space only with links, and works
-/// without.
-fn link(from: &Path, to: &Path) -> std::io::Result<()> {
-    fs::hard_link(from, to).or_else(|_| copy_atomic(from, to, None))
+/// without. Whether it linked.
+fn link(from: &Path, to: &Path) -> std::io::Result<bool> {
+    if fs::hard_link(from, to).is_ok() {
+        return Ok(true);
+    }
+    copy_atomic(from, to, None).map(|()| false)
 }
 
 /// Copies `from` into `to` via a sibling temporary file and rename so a
 /// concurrent reader never sees a partially written file, optionally setting
-/// its modified time before moving it into place. Uses a filesystem reflink
-/// (copy-on-write clone) when supported so cloned check/newer artifacts cost
-/// no extra disk while keeping an independent inode and mtime.
+/// its modified time before moving it into place. The copy keeps the source's
+/// permissions (a build script's program must stay one that runs), and the
+/// standard library makes it a copy-on-write clone where the filesystem can
+/// (`copy_file_range`, `fclonefileat`).
 fn copy_atomic(from: &Path, to: &Path, time: Option<std::time::SystemTime>) -> std::io::Result<()> {
     let tmp = temp_beside(to);
-    let cloned = try_reflink(from, &tmp).is_ok();
-    let result = if cloned { Ok(0) } else { fs::copy(from, &tmp) }.and_then(|_| {
+    let result = fs::copy(from, &tmp).and_then(|_| {
         if let Some(time) = time {
             File::options()
                 .write(true)
@@ -1296,52 +2071,6 @@ fn copy_atomic(from: &Path, to: &Path, time: Option<std::time::SystemTime>) -> s
         remove(&tmp);
     }
     result
-}
-
-/// Attempts a zero-copy filesystem reflink (copy-on-write clone) of `from`
-/// to `to` (`to` must not exist). Returns `Unsupported` where the platform
-/// or filesystem does not support reflinks.
-fn try_reflink(from: &Path, to: &Path) -> std::io::Result<()> {
-    #[cfg(target_os = "macos")]
-    {
-        use std::ffi::CString;
-        use std::os::unix::ffi::OsStrExt;
-        unsafe extern "C" {
-            fn clonefile(
-                src: *const std::ffi::c_char,
-                dst: *const std::ffi::c_char,
-                flags: u32,
-            ) -> std::ffi::c_int;
-        }
-        let src = CString::new(from.as_os_str().as_bytes())
-            .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "NUL in path"))?;
-        let dst = CString::new(to.as_os_str().as_bytes())
-            .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "NUL in path"))?;
-        // SAFETY: both paths are NUL-terminated C strings.
-        if unsafe { clonefile(src.as_ptr(), dst.as_ptr(), 0) } == 0 {
-            Ok(())
-        } else {
-            Err(std::io::Error::last_os_error())
-        }
-    }
-    #[cfg(target_os = "linux")]
-    {
-        let src = File::open(from)?;
-        let dst = File::options().write(true).create_new(true).open(to)?;
-        match rustix::fs::ioctl_ficlone(&dst, &src) {
-            Ok(()) => Ok(()),
-            Err(error) => {
-                drop(dst);
-                remove(to);
-                Err(error.into())
-            }
-        }
-    }
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-    {
-        let _ = (from, to);
-        Err(std::io::Error::from(std::io::ErrorKind::Unsupported))
-    }
 }
 
 /// The stdout of `rustc -vV`, cached under `<crates>/.rustc-vV/` by the
@@ -1370,6 +2099,14 @@ fn rustc_version(crates: &Path, rustc: &Path) -> Option<Vec<u8>> {
 
 fn rustc_version_cache_path(crates: &Path, rustc: &Path) -> Option<PathBuf> {
     let canonical = fs::canonicalize(rustc).unwrap_or_else(|_| rustc.to_path_buf());
+    // rustup's proxy is one file for every toolchain (a link to rustup, on
+    // Windows a copy of it): `RUSTUP_TOOLCHAIN` and the directory's
+    // override choose, which its path, size and time do not tell. A
+    // toolchain's own `bin` holds no rustup.
+    let proxy = format!("rustup{}", std::env::consts::EXE_SUFFIX);
+    if canonical.with_file_name(proxy).exists() {
+        return None;
+    }
     let meta = fs::metadata(&canonical).ok()?;
     let mtime = meta
         .modified()
@@ -1552,6 +2289,7 @@ mod tests {
         let members = Members {
             root: OsString::from("/work/tree"),
             tree: "0123abcd".to_owned(),
+            stamp: None,
         };
         let own = Compilation::of_package(&member, package.clone(), Some(members.clone()))
             .expect("shared");
@@ -1660,6 +2398,91 @@ mod tests {
             build_dir(&outside.join("memchr").join("a65c9359e7f3216b").join("out")),
             None
         );
+    }
+
+    /// A `-l static=` library is bundled into the rlib, and rustc's
+    /// dep-info does not name it: its content is part of the key, and a
+    /// compilation whose library is not found is not shared.
+    #[test]
+    fn a_static_native_library_is_part_of_the_key() {
+        let dir = crate::test_tmp::tempdir();
+        let libs = dir.path().join("libs");
+        fs::create_dir_all(&libs).unwrap();
+        let sources = dir.path().join("pkg");
+        let compilation = Compilation {
+            crate_name: "pkg".to_owned(),
+            extra: String::new(),
+            check: false,
+            script: false,
+            out_dir: dir.path().join("out"),
+            build: dir.path().join("c2").join("bc1f29c69ee791"),
+            crates: dir.path().join(".crates"),
+            sources,
+            local: None,
+        };
+        let search = format!("native={}", libs.display());
+        for (link, file) in [
+            ("static=foo", "libfoo.a"),
+            ("static:+whole-archive=foo", "foo.lib"),
+            ("static:+verbatim=odd.name", "odd.name"),
+        ] {
+            let args = args(&["-L", &search, "-l", link]);
+            let rustc = Path::new("rustc");
+            assert_eq!(compilation.key(rustc, &args), None, "{link}: no library");
+            fs::write(libs.join(file), "one").unwrap();
+            let first = compilation.key(rustc, &args).expect("a key");
+            assert_eq!(compilation.key(rustc, &args), Some(first.clone()));
+            fs::write(libs.join(file), "two").unwrap();
+            assert_ne!(compilation.key(rustc, &args), Some(first), "{link}");
+            fs::remove_file(libs.join(file)).unwrap();
+        }
+        // A library linked dynamically is not part of what is written.
+        let dynamic = args(&["-l", "dylib=absent"]);
+        assert!(compilation.key(Path::new("rustc"), &dynamic).is_some());
+    }
+
+    /// rustc's JSON messages double a path's `\`, and its dep-info writes a
+    /// space in one as `\ `: what an entry records names no build directory
+    /// or workspace in either spelling, and a hit names its own.
+    #[test]
+    fn escaped_paths_are_placeheld_too() {
+        let root = |name: &str| {
+            PathBuf::from(if cfg!(windows) {
+                format!(r"D:\a store\{name}")
+            } else {
+                format!("/a store/{name}")
+            })
+        };
+        let compilation = |name: &str| Compilation {
+            crate_name: "pkg".to_owned(),
+            extra: String::new(),
+            check: false,
+            script: false,
+            out_dir: root(name).join("out"),
+            build: root(name).join("build"),
+            crates: root(name).join(".crates"),
+            sources: root(name).join("pkg"),
+            local: Some(Members {
+                root: root(name).join("tree").into_os_string(),
+                tree: String::new(),
+                stamp: None,
+            }),
+        };
+        let printed = |name: &str| {
+            [root(name).join("build"), root(name).join("tree")]
+                .map(|path| {
+                    let path = path.join("x.rs").display().to_string();
+                    format!(
+                        "{path}\n{{\"file\":{}}}\n{}:\n",
+                        serde_json::to_string(&path).unwrap(),
+                        path.replace(' ', "\\ "),
+                    )
+                })
+                .concat()
+        };
+        let held = compilation("first").placeheld(&printed("first"));
+        assert!(!held.contains("first"), "{held}");
+        assert_eq!(compilation("second").placed(&held), printed("second"));
     }
 
     /// cargo 1.100 names a build script's files for the crate alone
@@ -1892,6 +2715,76 @@ mod tests {
         assert!(other.exists(), "unrelated crate output stays");
     }
 
+    /// Without its key's lock nothing is replayed: a hit that is then
+    /// compiled over hands cargo every message twice.
+    #[test]
+    fn nothing_is_replayed_without_the_keys_lock() {
+        let dir = crate::test_tmp::tempdir();
+        let out_dir = dir.path().join("out");
+        let crates = dir.path().join(".crates");
+        let entry = crates.join("ab").join("cd");
+        fs::create_dir_all(entry.join("files")).unwrap();
+        fs::create_dir_all(&out_dir).unwrap();
+        fs::write(entry.join("files").join("libpkg.rlib"), b"rlib").unwrap();
+        let meta = Meta {
+            schema: SCHEMA,
+            crate_name: "pkg".to_owned(),
+            files: vec!["libpkg.rlib".to_owned()],
+            sizes: vec![4],
+            dep_info: None,
+            messages: Vec::new(),
+            env: Vec::new(),
+            read: Vec::new(),
+        };
+        fs::write(entry.join("meta.json"), serde_json::to_vec(&meta).unwrap()).unwrap();
+        let index = crates.join(VARIANTS).join("key");
+        fs::create_dir_all(index.parent().unwrap()).unwrap();
+        fs::write(&index, "abcd\n").unwrap();
+        let compilation = Compilation {
+            crate_name: "pkg".to_owned(),
+            extra: String::new(),
+            check: false,
+            script: false,
+            out_dir: out_dir.clone(),
+            build: dir.path().join("c2").join("bc1f29c69ee791"),
+            crates: crates.clone(),
+            sources: dir.path().join("pkg"),
+            local: None,
+        };
+        // A file where the locks' directory belongs: no lock can be taken.
+        fs::write(crates.join(".locks"), b"").unwrap();
+        let lock = lock_key(&crates, "key");
+        assert!(lock.is_err());
+
+        let why = compilation
+            .locked_hit(&lock, &index, &[])
+            .expect_err("replayed without the lock");
+
+        assert!(why.starts_with("no lock for its key: "), "{why}");
+        assert!(!out_dir.join("libpkg.rlib").exists(), "outputs were placed");
+        assert!(!entry.join("used").exists(), "the entry was used");
+    }
+
+    /// A build script's program that is copied, not linked, must still run.
+    #[cfg(unix)]
+    #[test]
+    fn a_copy_of_a_program_can_still_be_run() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = crate::test_tmp::tempdir();
+        let program = dir.path().join("program");
+        fs::write(&program, b"#!/bin/sh\n").unwrap();
+        fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
+        for (name, time) in [
+            ("copy", None),
+            ("dated", Some(std::time::SystemTime::UNIX_EPOCH)),
+        ] {
+            let copy = dir.path().join(name);
+            copy_atomic(&program, &copy, time).unwrap();
+            let mode = fs::metadata(&copy).unwrap().permissions().mode();
+            assert_eq!(mode & 0o111, 0o111, "{name}: {mode:o}");
+        }
+    }
+
     #[test]
     fn intact_rejects_truncated_entry_file() {
         let dir = crate::test_tmp::tempdir();
@@ -1935,8 +2828,68 @@ mod tests {
         );
         let cache_file = rustc_version_cache_path(&crates, &rustc).expect("cache path");
         assert!(cache_file.is_file(), "version cache file should be written");
+        // What the cache holds is what is answered: rustc is not asked.
+        fs::write(&cache_file, "rustc cached").unwrap();
         let second = rustc_version(&crates, &rustc).expect("cached rustc -vV");
-        assert_eq!(first, second);
+        assert_eq!(second, b"rustc cached");
+    }
+
+    /// The `rustc` beside `rustup` is rustup itself under another name:
+    /// which toolchain it runs is not told by the file, so nothing is
+    /// cached for it.
+    #[test]
+    fn a_rustup_proxy_is_not_cached() {
+        let dir = crate::test_tmp::tempdir();
+        let suffix = std::env::consts::EXE_SUFFIX;
+        let rustc = dir.path().join(format!("rustc{suffix}"));
+        fs::write(&rustc, "proxy").unwrap();
+        let crates = dir.path().join(".crates");
+        assert!(rustc_version_cache_path(&crates, &rustc).is_some());
+        fs::write(dir.path().join(format!("rustup{suffix}")), "rustup").unwrap();
+        assert_eq!(rustc_version_cache_path(&crates, &rustc), None);
+    }
+
+    #[test]
+    fn a_link_slot_is_waited_for_and_its_holder_named() {
+        let dir = crate::test_tmp::tempdir();
+        let none = |_: &[String]| panic!("the slot is free");
+        let held = acquire_link_slot(dir.path(), 1, "first (pid 1)", PATIENCE, none).unwrap();
+        let (told, holders) = std::sync::mpsc::channel();
+        let path = dir.path().to_path_buf();
+        let second = std::thread::spawn(move || {
+            let waiting = |holders: &[String]| told.send(holders.to_vec()).unwrap();
+            acquire_link_slot(
+                &path,
+                1,
+                "second (pid 2)",
+                std::time::Duration::ZERO,
+                waiting,
+            )
+            .map(drop)
+        });
+        let patience = std::time::Duration::from_secs(30);
+        assert_eq!(holders.recv_timeout(patience).unwrap(), ["first (pid 1)"]);
+        assert!(!second.is_finished(), "one slot was held twice");
+        drop(held);
+        second.join().unwrap().unwrap();
+    }
+
+    #[test]
+    fn a_damaged_crate_file_is_reported_with_its_size_and_links() {
+        assert!(names_damage(br#"{"code":{"code":"E0786"}}"#));
+        assert!(names_damage(
+            b"error: only metadata stub found for `rlib` dependency"
+        ));
+        assert!(!names_damage(b"error[E0308]: mismatched types"));
+        let dir = crate::test_tmp::tempdir();
+        let rlib = dir.path().join("libfoo.rlib");
+        fs::write(&rlib, "stub").unwrap();
+        let extern_foo = format!("foo={}", rlib.display());
+        let report = damage_report(&args(&["--extern", &extern_foo]));
+        assert!(
+            report.contains("libfoo.rlib: 4 bytes, 1 link(s)"),
+            "{report}"
+        );
     }
 
     #[test]
@@ -1949,6 +2902,12 @@ mod tests {
         ])));
         assert!(is_heavy_link(&args(&["--test", "--emit=dep-info,link"])));
         assert!(is_heavy_link(&args(&["--crate-type", "proc-macro"])));
+        assert!(!is_heavy_link(&args(&[
+            "-",
+            "--crate-type",
+            "bin",
+            "--print=file-names"
+        ])));
         assert!(!is_heavy_link(&args(&[
             "--crate-type",
             "lib",
