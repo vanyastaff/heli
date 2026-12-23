@@ -325,18 +325,18 @@ fn package_name(name: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || b"-_.+".contains(&byte))
 }
 fn linked(metadata: &fs::Metadata) -> bool {
-    if metadata.file_type().is_symlink() {
-        return true;
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        metadata.file_attributes() & 0x400 != 0
-    }
-    #[cfg(not(windows))]
-    {
-        false
-    }
+    metadata.file_type().is_symlink() || reparse_point(metadata)
+}
+/// Whether the entry is a reparse point (`FILE_ATTRIBUTE_REPARSE_POINT`):
+/// a junction or another link that `is_symlink` does not report.
+#[cfg(windows)]
+fn reparse_point(metadata: &fs::Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    metadata.file_attributes() & 0x400 != 0
+}
+#[cfg(not(windows))]
+fn reparse_point(_: &fs::Metadata) -> bool {
+    false
 }
 fn real_dir(path: &Path) -> Result<(), String> {
     let metadata = fs::symlink_metadata(path).map_err(error)?;
