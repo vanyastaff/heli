@@ -823,3 +823,32 @@ fn builds_that_differ_in_a_variable_keep_their_own_entries() {
         );
     }
 }
+
+/// What a killed compilation left in the store's staging directory is
+/// removed by `gc`; what a live one holds stays.
+#[test]
+fn gc_removes_what_a_killed_compilation_left() {
+    let fixture = Fixture::new("basic");
+    let store = fixture.path("store");
+    fixture.configure(&format!("[store]\npaths = ['{}']\n", store.display()));
+    let staging = store.join(".crates").join(".staging");
+    for name in ["1-dead", "2-live"] {
+        write(
+            &staging.join(name).join("files").join("lib.rlib"),
+            "partial",
+        );
+    }
+    write(&staging.join("1-dead.lock"), "");
+    let live = std::fs::File::create(staging.join("2-live.lock")).expect("a lock");
+    live.lock().expect("hold the lock");
+
+    let output = fixture.heli(["gc"]).output().expect("run heli gc");
+    assert_success(&output, "cargo heli gc");
+
+    assert!(!staging.join("1-dead").exists(), "the dead staging stayed");
+    assert!(!staging.join("1-dead.lock").exists());
+    assert!(
+        staging.join("2-live").is_dir(),
+        "a live staging was removed"
+    );
+}

@@ -831,13 +831,12 @@ impl Compilation {
     /// Compiles into a staging directory, links its files into the output
     /// directory, and publishes it as `entry`; the compiler's exit code.
     fn miss(&self, rustc: &Path, args: &[OsString], key: &str) -> i32 {
-        let staging = self.crates.join(STAGING).join(format!(
-            "{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(0, |since| since.as_nanos())
-        ));
+        // Removed, unless published, when this is dropped; what a killed
+        // compilation leaves, `sweep` takes.
+        let Ok(held) = Staging::new(&self.crates) else {
+            return plain(rustc, args);
+        };
+        let staging = held.dir.as_path();
         let files = staging.join("files");
         if fs::create_dir_all(&files).is_err() {
             return plain(rustc, args);
@@ -857,7 +856,6 @@ impl Compilation {
             Ok(child) => child,
             Err(error) => {
                 eprintln!("cargo-heli: cannot run {}: {error}", rustc.display());
-                let _ = fs::remove_dir_all(&staging);
                 return 1;
             }
         };
@@ -896,18 +894,13 @@ impl Compilation {
                 messages.push(self.placeheld(&line));
             }
         }
-        let status = match child.wait() {
-            Ok(status) => status,
-            Err(_) => {
-                let _ = fs::remove_dir_all(&staging);
-                return 1;
-            }
+        let Ok(status) = child.wait() else {
+            return 1;
         };
         if !status.success() {
-            let _ = fs::remove_dir_all(&staging);
             return code(status);
         }
-        let code = match self.publish(&staging, &files, &linked, messages, key) {
+        let code = match self.publish(staging, &files, &linked, messages, key) {
             Ok(()) => 0,
             Err(error) => {
                 eprintln!(
@@ -919,11 +912,9 @@ impl Compilation {
                 for name in self.outputs(&files) {
                     let to = self.out_dir.join(&name);
                     if !to.exists() && copy_atomic(&files.join(&name), &to, None).is_err() {
-                        let _ = fs::remove_dir_all(&staging);
                         return 1;
                     }
                 }
-                let _ = fs::remove_dir_all(&staging);
                 0
             }
         };
@@ -1115,6 +1106,130 @@ struct Meta {
     /// The files it read outside the registry's sources, placeheld, each
     /// with its digest.
     read: Vec<(String, String)>,
+}
+
+/// A directory of [`STAGING`] in which an entry is made, its own while this
+/// lives: a lock file beside it is held, which the OS lets go when the
+/// process exits or is killed, and [`sweep`] takes what is left then.
+pub(crate) struct Staging {
+    pub(crate) dir: PathBuf,
+    lock: PathBuf,
+    _held: File,
+}
+
+impl Staging {
+    pub(crate) fn new(crates: &Path) -> std::io::Result<Self> {
+        let parent = crates.join(STAGING);
+        fs::create_dir_all(&parent)?;
+        // A process id is used again: the time tells its staging apart.
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |since| since.as_nanos());
+        let name = format!("{}-{now}", unique_suffix());
+        let lock = parent.join(format!("{name}.lock"));
+        let held = File::create_new(&lock)?;
+        held.lock()?;
+        // Made once the lock is held: a directory without its lock held is
+        // no one's.
+        let dir = parent.join(name);
+        fs::create_dir(&dir)?;
+        Ok(Self {
+            dir,
+            lock,
+            _held: held,
+        })
+    }
+}
+
+impl Drop for Staging {
+    fn drop(&mut self) {
+        // Renamed away where it was published.
+        let _ = fs::remove_dir_all(&self.dir);
+        remove(&self.lock);
+    }
+}
+
+/// How old what no lock speaks for must be before [`sweep`] takes it: a
+/// staging directory of a heli that took no lock, or one that is being made
+/// this moment.
+const LEFTOVER: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
+
+/// Removes from the `.crates/` of `store` what no entry is made of and
+/// nothing accounts for: what killed compilations and build-script runs
+/// left in [`STAGING`], entries without a record, and the lists of keys
+/// that have no entry left. `gc` and the daemon's eviction call it.
+pub fn sweep(store: &Path) {
+    let crates = store.join(DIR);
+    let old = |path: &Path| {
+        modified(path)
+            .and_then(|time| time.elapsed().ok())
+            .is_some_and(|age| age > LEFTOVER)
+    };
+    let listed = |dir: &Path| -> Vec<PathBuf> {
+        fs::read_dir(dir)
+            .map(|entries| {
+                entries
+                    .filter_map(Result::ok)
+                    .map(|entry| entry.path())
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    // Its lock, when no process holds it.
+    let free = |lock: &Path| -> Option<File> {
+        let file = File::options().write(true).open(lock).ok()?;
+        file.try_lock().ok()?;
+        Some(file)
+    };
+    for path in listed(&crates.join(STAGING)) {
+        let lock = path.with_extension("lock");
+        if path.is_dir() {
+            let name = path.file_name().unwrap_or_default().to_string_lossy();
+            let held = lock.is_file().then(|| free(&lock));
+            let abandoned = name.starts_with(DISCARDED)
+                || match &held {
+                    Some(free) => free.is_some(),
+                    None => old(&path),
+                };
+            if abandoned && fs::remove_dir_all(&path).is_ok() {
+                remove(&lock);
+            }
+        } else if !path.with_extension("").is_dir() && old(&path) && free(&path).is_some() {
+            remove(&path);
+        }
+    }
+    for outer in listed(&crates) {
+        if outer.file_name().is_none_or(|name| name.len() != 2) {
+            continue;
+        }
+        for entry in listed(&outer) {
+            // Without its record an entry is never used, listed or evicted.
+            // (A `.stale-` one is what an earlier heli moved aside.)
+            if entry.is_dir() && !entry.join("meta.json").is_file() && old(&entry)
+                || entry
+                    .extension()
+                    .is_some_and(|extension| extension.to_string_lossy().starts_with(DISCARDED))
+            {
+                let _ = fs::remove_dir_all(&entry);
+            }
+        }
+    }
+    for lists in [VARIANTS, crate::scripts::INDEX] {
+        for index in listed(&crates.join(lists)) {
+            let gone = || {
+                !variants(&crates, &index)
+                    .iter()
+                    .any(|entry| entry.join("meta.json").is_file())
+            };
+            let Some(key) = index.file_name() else {
+                continue;
+            };
+            // Under the key's lock: a compilation may be listing an entry.
+            if gone() && free(&crates.join(".locks").join(key)).is_some_and(|_held| gone()) {
+                remove(&index);
+            }
+        }
+    }
 }
 
 /// The entries `index` lists, newest last: each is an entry of the shared

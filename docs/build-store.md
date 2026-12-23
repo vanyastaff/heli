@@ -834,6 +834,13 @@ Anything the wrapper cannot do (no hardlinks across volumes, an entry gone
 mid-use) falls back to copying or to rustc itself: sharing can make a
 build faster and never fail it.
 
+An entry is made in `.crates/.staging`, in a directory whose lock the
+compiler's wrapper holds. A killed compilation (`cancel`, `stop --now`)
+leaves it behind: `gc`, and the daemon as it evicts, delete the staging
+directories no process holds, along with entries that have no record and
+the lists of keys that have no entry left. Those bytes are not part of the
+budget: nothing but a live compilation keeps them.
+
 Accounting counts an entry's files once, in `.crates/`, by link count:
 `status` shows what no build directory links (`crates` in the `disk`
 line, `disk.crates` in its JSON), and `gc` lists each entry as `crate`,

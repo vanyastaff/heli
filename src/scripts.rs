@@ -69,6 +69,10 @@ const RESTORED: &str = ".heli-restored";
 /// placeholder holds another.
 const SPELLINGS: [&str; 5] = ["", "-native", "-slashed", "-escaped", "-native-escaped"];
 
+/// The directory, in the store's `.crates/`, of the lists of the kept runs
+/// of each key.
+pub const INDEX: &str = ".scripts";
+
 /// The version of a kept run's layout and key.
 const SCHEMA: u32 = 1;
 
@@ -347,7 +351,7 @@ impl Run {
 
     /// The file that lists the kept runs of `key`.
     fn index(&self, key: &str) -> PathBuf {
-        self.crates.join(".scripts").join(key)
+        self.crates.join(INDEX).join(key)
     }
 
     /// Replays a kept run of `key` whose variables and files are as it
@@ -468,18 +472,8 @@ impl Run {
         let text = String::from_utf8_lossy(stdout);
         let env = self.named_variables(&text);
         let read = self.named_files(&text)?;
-        let staging = self.crates.join(".staging").join(format!(
-            "{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(0, |since| since.as_nanos())
-        ));
-        let kept = self.stage(&staging, stdout, stderr, env, read, key);
-        if kept.is_err() {
-            let _ = fs::remove_dir_all(&staging);
-        }
-        kept
+        let staging = crates::Staging::new(&self.crates)?;
+        self.stage(&staging.dir, stdout, stderr, env, read, key)
     }
 
     /// Writes the run into `staging`, publishes it as an entry and lists
