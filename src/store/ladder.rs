@@ -230,14 +230,15 @@ impl Measure {
 }
 
 /// The files under `path` (or `path` itself, a file), never through a link:
-/// a link counts nothing.
+/// a link counts nothing. Neither do the bytes of a `.crate` archive homes
+/// share ([`super::home::shared_archive`]).
 pub fn measure(path: &Path) -> Measure {
     let Ok(metadata) = std::fs::symlink_metadata(path) else {
         return Measure::default();
     };
     if metadata.is_file() {
         return Measure {
-            bytes: metadata.len(),
+            bytes: freed_by_deleting(path, &metadata),
             newest: modified(&metadata),
         };
     }
@@ -260,7 +261,7 @@ pub fn measure(path: &Path) -> Measure {
                 && let Ok(metadata) = entry.metadata()
             {
                 total.add(Measure {
-                    bytes: metadata.len(),
+                    bytes: freed_by_deleting(&entry.path(), &metadata),
                     newest: modified(&metadata),
                 });
             }
@@ -270,6 +271,14 @@ pub fn measure(path: &Path) -> Measure {
         total.newest = modified(&metadata);
     }
     total
+}
+
+fn freed_by_deleting(path: &Path, metadata: &std::fs::Metadata) -> u64 {
+    if super::home::shared_archive(path) {
+        0
+    } else {
+        metadata.len()
+    }
 }
 
 fn modified(metadata: &std::fs::Metadata) -> Option<u64> {
@@ -726,5 +735,26 @@ mod session_tests {
         let policy = Policy::of(&StoreConfig::default());
         let victims = candidates(&[surveyed], &policy, &[], now);
         assert!(victims.is_empty(), "{victims:?}");
+    }
+}
+
+#[cfg(test)]
+mod shared_archive_tests {
+    use super::*;
+
+    /// A `.crate` archive homes hard-link from the shared cache takes its
+    /// bytes once, and retiring one of them frees none of it.
+    #[test]
+    fn an_archive_linked_elsewhere_is_not_a_homes_to_free() {
+        let temp = crate::test_tmp::tempdir();
+        let home = temp.path().join("home");
+        let registry = home.join("registry").join("cache").join("index");
+        std::fs::create_dir_all(&registry).unwrap();
+        let shared = temp.path().join("shared.crate");
+        std::fs::write(&shared, [0_u8; 1000]).unwrap();
+        std::fs::hard_link(&shared, registry.join("shared-1.0.0.crate")).unwrap();
+        std::fs::write(registry.join("own-1.0.0.crate"), [0_u8; 10]).unwrap();
+        assert_eq!(measure(&home).bytes, 10);
+        assert_eq!(super::super::sizes::scan(&home, &[]).total(), 10);
     }
 }
