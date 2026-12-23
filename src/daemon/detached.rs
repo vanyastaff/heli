@@ -8,8 +8,9 @@
 //! - After [`DEMOTE_AFTER`] without a client, a run is weighed `background`
 //!   (`crate::pool::broker`) until a client attaches again, which restores
 //!   its own priority: runs somebody waits for take its slots first.
-//! - After [`CANCEL_AFTER`] without a client, while another run waits for a
-//!   slot, it is cancelled: its record says so on its stderr
+//! - After [`CANCEL_AFTER`] without a client, while a run somebody follows
+//!   waits for a slot of a pool that has been saturated for a while
+//!   (`Broker::contended`), it is cancelled: its record says so on its stderr
 //!   ([`record_line`]), as do `status` (`exit.detached`) and the daemon's
 //!   log, and the event log gets a `cancel` event.
 //!
@@ -28,7 +29,7 @@ use crate::run_id::RunId;
 /// How long a run goes without a client before it is weighed background.
 pub const DEMOTE_AFTER: Duration = Duration::from_secs(120);
 /// How long a run goes without a client before it is cancelled, while
-/// another run waits for a slot.
+/// the pool is contended.
 pub const CANCEL_AFTER: Duration = Duration::from_secs(600);
 /// How often the daemon looks at the runs no client follows.
 const POLL: Duration = Duration::from_secs(1);
@@ -47,9 +48,13 @@ impl Daemon {
             let cancel_after = seam
                 .detached_cancel_ms
                 .map_or(CANCEL_AFTER, Duration::from_millis);
-            for run in self.registry.unattended() {
+            let unattended = self.registry.unattended();
+            // Runs nobody follows do not count: cancelling one for another
+            // of them helps nobody.
+            let nobody: Vec<RunId> = unattended.iter().map(|run| run.id).collect();
+            for run in unattended {
                 if run.since >= cancel_after {
-                    let waiting = self.broker.waiting(run.id);
+                    let waiting = self.broker.contended(&nobody);
                     if waiting > 0 {
                         self.cancel_detached(
                             run.id,

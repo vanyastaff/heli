@@ -570,3 +570,52 @@ fn a_run_without_a_client_is_cancelled_while_another_waits_for_a_slot() {
     std::fs::write(fixture.path("waiting.stop"), "").expect("stop the second run");
     assert_success(&finish(waiting), "the run that waited");
 }
+
+/// A run pool with no free slot for a moment is not contention (#121): with
+/// most of the host pool idle, a run nobody follows goes on, however often a
+/// small run beside it takes the one slot free in its pool.
+#[test]
+fn a_run_without_a_client_is_not_cancelled_by_a_momentary_wait() {
+    let fixture = Fixture::new("basic");
+    fixture.configure(
+        "[pool]\nslots = 16\n\n[test]\ndetached_demote_ms = 100\ndetached_cancel_ms = 200\n",
+    );
+    let echo = fixture.echo_args();
+    let gate = fixture.path("gate");
+    let mut call = fixture.heli(["exec", "--"]);
+    call.arg(&echo)
+        .arg("abandoned")
+        .env("ECHO_WAIT_FOR", &gate)
+        .env("ECHO_PID", "1");
+    let abandoned = start(&mut call);
+    let status = fixture.wait_for_status("the run", |status| runs(status).len() == 1);
+    let id = runs(&status)[0]["id"].as_str().expect("an id").to_owned();
+    fixture.wait_for_run_output(&id);
+    support::kill_tree(abandoned.id());
+    let _ = finish(abandoned);
+    fixture.wait_for_status("its client to be gone", |status| {
+        listed(status, &id).is_some_and(|run| run["attached_clients"] == 0)
+    });
+
+    // Workers that hold their slots for a moment each and come back at
+    // once: the run's pool is empty again and again, the host pool never.
+    let stop = fixture.path("small.stop");
+    let mut small = fixture.heli(["exec", "--"]);
+    small
+        .arg(fixture.binary("jobs"))
+        .env("JOBS_WORKERS", "4")
+        .env("JOBS_HOLD_MS", "5")
+        .env("JOBS_GAP_MS", "1")
+        .env("JOBS_STOP", &stop);
+    let small = start(&mut small);
+    fixture.wait_for_status("the small run", |status| runs(status).len() == 2);
+    // Several looks of the watcher past `detached_cancel_ms`.
+    std::thread::sleep(Duration::from_secs(8));
+    let status = fixture.status();
+    let run = listed(&status, &id).expect("listed");
+    assert_eq!(run["exit"], Value::Null, "{status}");
+
+    std::fs::write(&stop, "").expect("stop the small run");
+    assert_success(&finish(small), "the small run");
+    std::fs::write(&gate, "").expect("open the gate");
+}

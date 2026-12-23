@@ -289,8 +289,11 @@ configuration and changes nothing. The `--json` document has `schema` 1,
      weighed `background` ([host pool](host-pool.md), "Priorities") until
      one attaches again (`rerun`, or the same command: Attach), which
      restores its own priority: runs somebody waits for take its slots
-     first. After ten minutes without a client, while another run waits for
-     a slot, it is cancelled: its record ends with `cargo-heli: r17:
+     first. After ten minutes without a client, while a run somebody
+     follows waits for a slot and the pool has been saturated for five
+     seconds or more ([host pool](host-pool.md), "Saturation"), it is
+     cancelled (a run pool that is empty for a moment while the host has
+     free slots is no reason): its record ends with `cargo-heli: r17:
      cancelled: no client followed it for 600 s while 3 runs waited for
      slots`, `status` lists it as `cancelled (no client)` (`exit.detached`),
      and the daemon's log says so, as it says when a run is demoted and

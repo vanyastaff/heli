@@ -57,8 +57,9 @@
 //! **Saturation** (docs/host-pool.md, "Saturation"): the pool is saturated
 //! while the host pool has no free slot, two runs or more are active and
 //! one of them waits; a spell of it ends once it has not been for [`CALM`].
-//! Nothing changes for that: no run is held back. The
-//! broker only counts it, for `status` and the runs' stderr
+//! No run is held back for it (only a run no client follows may be cancelled
+//! while it goes on, [`Broker::contended`]). The
+//! broker counts it, for `status` and the runs' stderr
 //! ([`Broker::pressure`], [`Broker::crowding`]), and reports each spell
 //! that lasted [`SATURATED_AFTER`] or more as it ends ([`Spell`]). It also
 //! keeps every run's waits for a lent slot over the last [`WINDOW`].
@@ -335,15 +336,26 @@ impl Broker {
         self.changed.notify_all();
     }
 
-    /// How many runs other than `except` may be waiting for a slot, counted
-    /// now.
-    pub fn waiting(&self, except: RunId) -> usize {
+    /// How many runs other than `except` wait for a slot of a pool that is
+    /// really contended: the pool has been saturated for [`SATURATED_AFTER`]
+    /// or more, and they wait now. 0 when it has not: a run pool is empty for
+    /// a moment whenever its processes take what it was lent, however idle
+    /// the host pool is, and that is nothing to act on.
+    pub fn contended(&self, except: &[RunId]) -> usize {
         let mut state = self.lock();
-        state.observe(Instant::now());
+        let now = Instant::now();
+        state.observe(now);
+        if state
+            .saturated
+            .as_ref()
+            .is_none_or(|spell| now.saturating_duration_since(spell.since) < SATURATED_AFTER)
+        {
+            return 0;
+        }
         state
             .runs
             .iter()
-            .filter(|(id, run)| **id != except && run.waiting())
+            .filter(|(id, run)| !except.contains(id) && run.waiting())
             .count()
     }
 
