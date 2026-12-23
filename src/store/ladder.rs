@@ -6,8 +6,8 @@
 //! directory together take more than B), heli evicts until they take at
 //! most 85 % of B. Under the floor (a volume holding a store or a
 //! registered `target/` directory has less than F free, counting what its
-//! trash still holds as free), it evicts on that volume until F is free.
-//! Without a budget or a floor, nothing is evicted.
+//! trash still holds as free), it evicts on that volume until 115 % of F is
+//! free: stopping at F, the next build takes it under again. Without a budget or a floor, nothing is evicted.
 //!
 //! **What, in this order** (a tier's ages are configurable, `[store]`):
 //!
@@ -149,6 +149,12 @@ impl Policy {
     /// of the budget.
     pub fn target(budget: u64) -> u64 {
         budget / 100 * 85 + budget % 100 * 85 / 100
+    }
+
+    /// What eviction frees past a floor once a volume is under it: 15 % of
+    /// the floor, as it goes 15 % below the budget.
+    pub fn margin(floor: u64) -> u64 {
+        floor / 100 * 15 + floor % 100 * 15 / 100
     }
 }
 

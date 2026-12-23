@@ -246,8 +246,11 @@ with a free-space floor F on each volume that holds one of them (`[store]
 floor_mb`). Neither has a default until that is settled
 ([open questions](architecture.md#open-questions)):
 without them, nothing is evicted. Over budget, heli evicts down to 85 % of
-B. Under the floor, it evicts on that volume until F is free there,
-counting what its trash still holds as free. It evicts what is cheapest to
+B. Under the floor, it evicts on that volume until F and 15 % more is free
+there, counting what its trash still holds as free: stopping at F, the next
+build takes the volume under again, its runs move to another store
+([placement](#placement)) and the next pass evicts again. What is left
+(`left`) counts only what a volume is still under F. It evicts what is cheapest to
 regenerate first, oldest first within each tier (the ages are `[store]
 scratch_hours`, `unknown_hours`, `crate_hours`, `unit_hours`, `orphan_hours`,
 `idle_hours` and `dir_hours`).
@@ -320,7 +323,7 @@ that volume, whatever their age: first what no live workspace will miss
 (scratch copies, build directories of no known workspace, orphans whatever
 `orphan_hours`), longest unused first; then the live directories' units,
 `incremental/` and tool caches; last the live directories whole, longest
-idle first, until F is free. Such a victim serves the floor only, never
+idle first, until F and its margin are free. Such a victim serves the floor only, never
 the budget; `gc` marks it `floor` in its JSON, its reason ends with
 `<volume> under its floor`, and so does the event log's `evict` event
 (#132, #134).

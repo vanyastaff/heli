@@ -189,6 +189,7 @@ pub fn plan(
         );
     }
     let mut left = goals;
+    let margin = policy.floor.map_or(0, Policy::margin);
     pass.victims = match scope {
         Scope::Ladder => ladder::plan(candidates, &pass.dirs, &mut left),
         Scope::Superseded => {
@@ -203,6 +204,11 @@ pub fn plan(
             candidates
         }
     };
+    // A volume the victims bring up to its floor is not left under it, even
+    // short of the margin.
+    for (_, need) in &mut left.floors {
+        *need = need.saturating_sub(margin);
+    }
     pass.left = left;
     pass
 }
@@ -311,7 +317,8 @@ fn goals(policy: &Policy, used: u64, busy: u64, volumes: &[Volume]) -> Goals {
             .iter()
             .filter_map(|volume| {
                 let free = volume.free?.saturating_add(volume.pending);
-                (free < floor).then(|| (volume.root.clone(), floor - free))
+                let clear = floor.saturating_add(Policy::margin(floor));
+                (free < floor).then(|| (volume.root.clone(), clear - free))
             })
             .collect(),
     };
@@ -567,5 +574,32 @@ fn still_orphan(dir: &Dir, state: State) -> bool {
             dir.owner.as_ref() == Some(&owner) && !dir.kind.workspace_exists(&owner.workspace)
         }
         None => dir.kind == Kind::Home && state == State::Unknown,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::StoreConfig;
+
+    /// Eviction that stops at the floor leaves the volume where the next
+    /// build takes it under again, and placement moves it away again.
+    #[test]
+    fn under_the_floor_eviction_frees_past_it() {
+        let policy = Policy::of(&StoreConfig {
+            floor_mb: Some(100),
+            ..StoreConfig::default()
+        });
+        let volume = |free_mb: u64| {
+            [Volume {
+                root: PathBuf::from("d"),
+                free: Some(free_mb << 20),
+                pending: 0,
+            }]
+        };
+        let under = goals(&policy, 0, 0, &volume(90));
+        assert_eq!(under.floors, [(PathBuf::from("d"), 25 << 20)]);
+        // It starts only under the floor itself.
+        assert!(goals(&policy, 0, 0, &volume(100)).floors.is_empty());
     }
 }
