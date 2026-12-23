@@ -1178,7 +1178,10 @@ links in `<state>/h/.crate-cache/` (#131): when a new isolated home is
 staged, heli harvests `.crate` files from existing non-busy homes of that
 original home and hard-links them into the staged home's `registry/cache/`
 before atomic publication, keeping `registry/src`, `registry/index`, `git/`
-and Cargo's package-cache locks private to each worktree. A shared archive
+and Cargo's package-cache locks private to each worktree. Only an archive
+its home has unpacked (`registry/src/<registry>/<crate>/.cargo-ok`) is
+harvested, so a download cut short is not passed on; a bad archive cached
+by heli 0.0.11 or earlier is cleared by deleting `.crate-cache`. A shared archive
 (a `.crate` with more than one link) counts in no home's size, since
 retiring a home frees none of it; the archives are therefore outside B.
 Eviction prunes a cached `.crate` file once no home has linked it for
