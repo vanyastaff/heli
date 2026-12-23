@@ -1276,13 +1276,13 @@ fn link(from: &Path, to: &Path) -> std::io::Result<()> {
 
 /// Copies `from` into `to` via a sibling temporary file and rename so a
 /// concurrent reader never sees a partially written file, optionally setting
-/// its modified time before moving it into place. Uses a filesystem reflink
-/// (copy-on-write clone) when supported so cloned check/newer artifacts cost
-/// no extra disk while keeping an independent inode and mtime.
+/// its modified time before moving it into place. The copy keeps the source's
+/// permissions (a build script's program must stay one that runs), and the
+/// standard library makes it a copy-on-write clone where the filesystem can
+/// (`copy_file_range`, `fclonefileat`).
 fn copy_atomic(from: &Path, to: &Path, time: Option<std::time::SystemTime>) -> std::io::Result<()> {
     let tmp = temp_beside(to);
-    let cloned = try_reflink(from, &tmp).is_ok();
-    let result = if cloned { Ok(0) } else { fs::copy(from, &tmp) }.and_then(|_| {
+    let result = fs::copy(from, &tmp).and_then(|_| {
         if let Some(time) = time {
             File::options()
                 .write(true)
@@ -1296,52 +1296,6 @@ fn copy_atomic(from: &Path, to: &Path, time: Option<std::time::SystemTime>) -> s
         remove(&tmp);
     }
     result
-}
-
-/// Attempts a zero-copy filesystem reflink (copy-on-write clone) of `from`
-/// to `to` (`to` must not exist). Returns `Unsupported` where the platform
-/// or filesystem does not support reflinks.
-fn try_reflink(from: &Path, to: &Path) -> std::io::Result<()> {
-    #[cfg(target_os = "macos")]
-    {
-        use std::ffi::CString;
-        use std::os::unix::ffi::OsStrExt;
-        unsafe extern "C" {
-            fn clonefile(
-                src: *const std::ffi::c_char,
-                dst: *const std::ffi::c_char,
-                flags: u32,
-            ) -> std::ffi::c_int;
-        }
-        let src = CString::new(from.as_os_str().as_bytes())
-            .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "NUL in path"))?;
-        let dst = CString::new(to.as_os_str().as_bytes())
-            .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "NUL in path"))?;
-        // SAFETY: both paths are NUL-terminated C strings.
-        if unsafe { clonefile(src.as_ptr(), dst.as_ptr(), 0) } == 0 {
-            Ok(())
-        } else {
-            Err(std::io::Error::last_os_error())
-        }
-    }
-    #[cfg(target_os = "linux")]
-    {
-        let src = File::open(from)?;
-        let dst = File::options().write(true).create_new(true).open(to)?;
-        match rustix::fs::ioctl_ficlone(&dst, &src) {
-            Ok(()) => Ok(()),
-            Err(error) => {
-                drop(dst);
-                remove(to);
-                Err(error.into())
-            }
-        }
-    }
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-    {
-        let _ = (from, to);
-        Err(std::io::Error::from(std::io::ErrorKind::Unsupported))
-    }
 }
 
 /// The stdout of `rustc -vV`, cached under `<crates>/.rustc-vV/` by the
