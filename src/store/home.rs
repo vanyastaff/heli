@@ -104,11 +104,11 @@ pub fn crate_cache(home_base: &Path, original_home: &Path) -> PathBuf {
 /// (#131).
 pub(crate) fn shared_archive(path: &Path) -> bool {
     let named = |dir: Option<&Path>, name: &str| {
-        dir.and_then(Path::file_name)
-            .is_some_and(|dir| dir == name)
+        dir.and_then(Path::file_name).is_some_and(|dir| dir == name)
     };
     let cache = path.parent().and_then(Path::parent);
-    path.extension().is_some_and(|extension| extension == "crate")
+    path.extension()
+        .is_some_and(|extension| extension == "crate")
         && named(cache, "cache")
         && named(cache.and_then(Path::parent), "registry")
         && hard_link_count(path).is_some_and(|links| links > 1)
