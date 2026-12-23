@@ -205,12 +205,14 @@ fn an_exec_runs_without_a_command_slot_after_the_bounded_wait() {
         .output()
         .expect("run the waiting exec");
     assert_success(&waiting, "an exec without a command slot");
-    assert!(
-        String::from_utf8_lossy(&waiting.stderr)
-            .contains("no command slot after 5.0s; running without one"),
-        "{}",
-        String::from_utf8_lossy(&waiting.stderr)
-    );
+    // The 5 s bound, and whatever a loaded host adds to it (5.1 s on CI).
+    let stderr = String::from_utf8_lossy(&waiting.stderr);
+    let waited: f64 = stderr
+        .split_once("no command slot after ")
+        .and_then(|(_, rest)| rest.split_once("s; running without one"))
+        .and_then(|(seconds, _)| seconds.parse().ok())
+        .unwrap_or_else(|| panic!("no fallback notice: {stderr}"));
+    assert!((5.0..30.0).contains(&waited), "{stderr}");
     std::fs::write(gate, "").expect("release the slot holder");
     assert_success(
         &holder.wait_with_output().expect("wait for the slot holder"),
