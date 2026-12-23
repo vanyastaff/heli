@@ -24,6 +24,7 @@
 use std::ffi::{OsStr, c_void};
 use std::io;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+use std::sync::Arc;
 
 use windows_sys::Win32::Foundation::{
     DUPLICATE_SAME_ACCESS, DuplicateHandle, ERROR_ALREADY_EXISTS, ERROR_TOO_MANY_POSTS,
@@ -81,6 +82,9 @@ pub struct Jobserver {
     semaphore: OwnedHandle,
     name: String,
     slots: u32,
+    /// Shared with each waiter, which holds a handle of its own to the
+    /// semaphore: [`Jobserver::holders`] is not to count it as another's.
+    waiters: Arc<()>,
 }
 
 impl Jobserver {
@@ -92,6 +96,7 @@ impl Jobserver {
             semaphore,
             name,
             slots: u32::try_from(maximum).unwrap_or(0),
+            waiters: Arc::default(),
         };
         Ok((jobserver, opened))
     }
@@ -119,6 +124,7 @@ impl Jobserver {
             semaphore,
             name,
             slots: u32::try_from(maximum).unwrap_or(0),
+            waiters: Arc::default(),
         })
     }
 
@@ -141,6 +147,7 @@ impl Jobserver {
             semaphore,
             name,
             slots: maximum,
+            waiters: Arc::default(),
         })
     }
 
@@ -223,10 +230,11 @@ impl Jobserver {
             .filter(|&pid| is_process_alive(pid))
             .count();
         let excluded = u32::try_from(alive).unwrap_or(u32::MAX);
+        let own = u32::try_from(Arc::strong_count(&self.waiters)).unwrap_or(u32::MAX);
         Ok(Holders {
             others: information
                 .handle_count
-                .saturating_sub(1)
+                .saturating_sub(own)
                 .saturating_sub(excluded),
             excluded,
         })
@@ -264,6 +272,7 @@ impl Jobserver {
             semaphore,
             // SAFETY: a fresh handle, owned from here on.
             cancel: unsafe { OwnedHandle::from_raw_handle(event) },
+            _counted: Arc::clone(&self.waiters),
         })
     }
 
@@ -322,6 +331,7 @@ pub struct Waiter {
     semaphore: OwnedHandle,
     /// Signalled to cancel a wait.
     cancel: OwnedHandle,
+    _counted: Arc<()>,
 }
 
 impl Waiter {

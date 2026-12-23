@@ -51,13 +51,23 @@ use crate::ipc::{self, Stream};
 use crate::locations::Locations;
 use crate::{autostart, daemon, environment, nesting};
 
-/// How long a starting daemon may take to listen.
+/// How long a starting daemon may take to listen while nothing shows that
+/// one is coming: the process this start watches has exited (a daemon that
+/// found the lock held), or there is none to watch (the registration was
+/// asked to start it).
 const START_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// Exit code of `daemon --detach` when no daemon listened within
-/// [`START_TIMEOUT`]. The client waits with the same deadline, and which of
-/// the two expires first is a race; the client reads this code as
-/// [`StartError::TimedOut`], so it reports a timeout either way.
+/// How long a starting daemon may take to listen while the process this
+/// start launched still runs. On a loaded host a daemon can take longer
+/// than [`START_TIMEOUT`] to listen; giving up then would run the command
+/// outside the pool when the host is busiest, and fail `self-upgrade`.
+const START_PATIENCE: Duration = Duration::from_secs(30);
+
+/// Exit code of `daemon --detach` when no daemon listened in time
+/// ([`START_TIMEOUT`], or [`START_PATIENCE`] while its daemon runs). The
+/// client waits with the same deadlines, and which expires first is a race;
+/// the client reads this code as [`StartError::TimedOut`], so it reports a
+/// timeout either way.
 const DETACH_TIMED_OUT: i32 = 4;
 
 /// The first pause before `daemon --detach` starts again a daemon that
@@ -80,8 +90,8 @@ pub struct Launched {
 pub enum StartError {
     /// The process exited with this code before a daemon listened.
     Exited(i32),
-    /// Nothing listened within [`START_TIMEOUT`].
-    TimedOut,
+    /// Nothing listened within this long of the start.
+    TimedOut(Duration),
     /// Something is at the endpoint, but it cannot be used.
     Unreachable(io::Error),
 }
@@ -125,12 +135,12 @@ pub fn detach(depth: u32) -> ! {
     let Ok(mut daemon) = start() else {
         std::process::exit(1)
     };
-    let deadline = Instant::now() + START_TIMEOUT;
+    let started = Instant::now();
     std::process::exit(
-        match listening(&locations, &mut daemon, deadline, Some(&start)) {
+        match listening(&locations, &mut daemon, started, Some(&start)) {
             Ok(_probe) => 0,
             Err(StartError::Exited(code)) => code,
-            Err(StartError::TimedOut) => DETACH_TIMED_OUT,
+            Err(StartError::TimedOut(_)) => DETACH_TIMED_OUT,
             Err(StartError::Unreachable(_)) => 1,
         },
     )
@@ -143,9 +153,9 @@ pub fn detach(depth: u32) -> ! {
 /// client by killing its process tree would kill the daemon and its runs
 /// too. The stage exits as soon as it sees the daemon listen.
 pub fn wait(locations: &Locations, launched: &mut Launched) -> Result<Stream, StartError> {
-    let deadline = Instant::now() + START_TIMEOUT;
-    let stream = listening(locations, launched, deadline, None)?;
-    while launched.running() && Instant::now() < deadline {
+    let started = Instant::now();
+    let stream = listening(locations, launched, started, None)?;
+    while launched.running() && started.elapsed() < START_PATIENCE {
         std::thread::sleep(Duration::from_millis(1));
     }
     Ok(stream)
@@ -158,16 +168,27 @@ pub fn wait(locations: &Locations, launched: &mut Launched) -> Result<Stream, St
 /// exited [`daemon::ALREADY_RUNNING`] is started again with it, after a
 /// pause, while nothing listens (see [`detach`]). A daemon the autostart
 /// registration starts is not this process's to watch, so only the
-/// deadline ends that wait.
+/// deadline ends that wait. The deadline is [`START_TIMEOUT`] after
+/// `started`, or [`START_PATIENCE`] while the process first launched still
+/// runs: a daemon started again found the lock held, and is no sign that
+/// one is coming, however long it takes to exit.
 fn listening(
     locations: &Locations,
     launched: &mut Launched,
-    deadline: Instant,
+    started: Instant,
     restart: Option<&dyn Fn() -> io::Result<Launched>>,
 ) -> Result<Stream, StartError> {
     let mut pause = RESTART_PAUSE;
     let mut restart_at = None;
+    let mut restarted = false;
     loop {
+        let patient = !restarted && launched.running();
+        let deadline = started
+            + if patient {
+                START_PATIENCE
+            } else {
+                START_TIMEOUT
+            };
         match ipc::connect(&locations.endpoint, deadline) {
             Ok(stream) => return Ok(stream),
             // Busy, a daemon is there: it listens, but was not reached by
@@ -183,16 +204,17 @@ fn listening(
                     let at = *restart_at.get_or_insert(now + pause);
                     if now >= at {
                         *launched = restart().map_err(|_| StartError::Exited(1))?;
+                        restarted = true;
                         restart_at = None;
                         pause = (pause * 2).min(RESTART_PAUSE_MAX);
                     }
                 }
             }
-            Some(DETACH_TIMED_OUT) => return Err(StartError::TimedOut),
+            Some(DETACH_TIMED_OUT) => return Err(StartError::TimedOut(started.elapsed())),
             Some(code) => return Err(StartError::Exited(code)),
         }
         if Instant::now() >= deadline {
-            return Err(StartError::TimedOut);
+            return Err(StartError::TimedOut(started.elapsed()));
         }
         std::thread::sleep(Duration::from_millis(10));
     }
@@ -206,9 +228,9 @@ impl StartError {
                 "the heli daemon exited with code {code} as it started (see {})",
                 locations.log_file().display()
             ),
-            Self::TimedOut => format!(
+            Self::TimedOut(waited) => format!(
                 "the heli daemon did not listen within {} s of its start",
-                START_TIMEOUT.as_secs()
+                waited.as_secs()
             ),
             Self::Unreachable(error) => format!(
                 "cannot reach the heli daemon at {}: {error}",

@@ -64,6 +64,13 @@
 //! that lasted [`SATURATED_AFTER`] or more as it ends ([`Spell`]). It also
 //! keeps every run's waits for a lent slot over the last [`WINDOW`].
 //!
+//! **The memory governor's turn.** While it waits for a slot of the host
+//! pool ([`Pool::owed`]), the broker lends none, and takes one back from the
+//! run that uses the most when the host pool has none free: that slot goes
+//! to the governor, which waits in line for it. It takes back one for each
+//! wait: where another reader of the pool wins it, no more follow. Each run
+//! keeps its implicit job, so none stops for it.
+//!
 //! The broker counts every slot it takes out of the host pool, and stops
 //! counting it as it gives it back, each as one step under the host pool's
 //! lock ([`Pool::lend`], [`Pool::repay`]): [`Broker::lent`], which the host
@@ -608,7 +615,9 @@ impl Broker {
             }
         }
         let shares = self.shares(state);
-        while let Some(id) = state.next_loan(&shares) {
+        while !self.host.owed()
+            && let Some(id) = state.next_loan(&shares)
+        {
             if !self.host.lend(&self.lent).unwrap_or(false) {
                 break;
             }
@@ -676,7 +685,7 @@ impl Broker {
         let wanted: Vec<(RunId, bool)> = state
             .runs
             .iter()
-            .map(|(&id, run)| (id, self.wants_back(state, run)))
+            .map(|(&id, run)| (id, self.wants_back(state, id, run)))
             .collect();
         for (id, wanted) in wanted {
             let run = state.runs.get_mut(&id).expect("BUG: a run just listed");
@@ -710,10 +719,14 @@ impl Broker {
     /// Whether `run` gives slots back now (Reclaim, in the module docs):
     /// the host pool has no free slot, and another run waits that would use
     /// no more slots for its weight with one more than `run` would with one
-    /// fewer, while `run` uses more than its share.
-    fn wants_back(&self, state: &State, run: &Run) -> bool {
+    /// fewer, while `run` uses more than its share. While the governor
+    /// waits for a slot, the run that uses the most gives it one.
+    fn wants_back(&self, state: &State, id: RunId, run: &Run) -> bool {
         if self.host.free().unwrap_or(0) != 0 {
             return false;
+        }
+        if self.host.owed() {
+            return !self.host.reclaimed() && state.fullest_lent() == Some(id);
         }
         let Some(neediest) = state.neediest_waiting() else {
             return false;
@@ -761,7 +774,7 @@ impl Broker {
             let still_wanted = state
                 .runs
                 .get(&id)
-                .is_some_and(|run| self.wants_back(&state, run));
+                .is_some_and(|run| self.wants_back(&state, id, run));
             // Gone, the run took its pool with it, and the slot.
             let Some(run) = state.runs.get_mut(&id) else {
                 return;
@@ -776,6 +789,9 @@ impl Broker {
                 Ok(true) if reclaim.wanted => {
                     run.lent = run.lent.saturating_sub(1);
                     run.loans.reclaimed += 1;
+                    if self.host.owed() {
+                        self.host.mark_reclaimed();
+                    }
                     self.give_host();
                     self.settle(&mut state, now);
                     self.changed.notify_all();
@@ -879,6 +895,16 @@ impl State {
         self.waiting_in_order()
             .first()
             .map(|(_, run)| (run.in_use(), run.weight))
+    }
+
+    /// Of the runs whose processes hold a slot lent to them, the one that
+    /// uses the most, the oldest among equals.
+    fn fullest_lent(&self) -> Option<RunId> {
+        self.runs
+            .iter()
+            .filter(|(_, run)| run.lent > run.free && !run.unreclaimable)
+            .max_by_key(|&(&id, run)| (run.in_use(), std::cmp::Reverse(id)))
+            .map(|(&id, _)| id)
     }
 
     /// The run the next free slot of the host pool goes to: the neediest
@@ -1064,7 +1090,11 @@ impl Loans {
 
 #[cfg(test)]
 mod tests {
-    use super::{Run, State, yields};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::time::{Duration, Instant};
+
+    use super::{Broker, Pool, Run, RunPool, State, yields};
     use crate::priority::Priority::{self, Background, Interactive, Normal};
     use crate::run_id::RunId;
 
@@ -1090,6 +1120,60 @@ mod tests {
 
     fn share(state: &State, free: u32, number: u64) -> f64 {
         state.shares(free).of(&state.runs[&RunId::new(number)])
+    }
+
+    #[test]
+    fn a_run_whose_slots_cannot_be_taken_back_is_passed_over() {
+        let mut fullest = run(Normal, 3, false);
+        fullest.lent = 2;
+        fullest.unreclaimable = true;
+        let mut other = run(Normal, 1, false);
+        other.lent = 1;
+        assert_eq!(
+            state(vec![fullest, other]).fullest_lent(),
+            Some(RunId::new(2))
+        );
+    }
+
+    /// One slot comes back for the governor's wait: where another reader
+    /// wins it, no more follow it.
+    #[test]
+    fn one_slot_is_taken_back_for_each_wait_of_the_governor() {
+        let dir = crate::test_tmp::tempdir();
+        let name = if cfg!(windows) {
+            std::ffi::OsString::from(format!("heli-back-test-{}", std::process::id()))
+        } else {
+            dir.path().join("pool").into_os_string()
+        };
+        let host = Arc::new(Pool::open(&name, 3).unwrap().0);
+        let broker = Broker::start(Arc::clone(&host), Box::new(|_| {}));
+        let id = RunId::new(1);
+        broker.open(id, Normal);
+        let on_run = |act: &dyn Fn(&RunPool) -> bool| {
+            act(broker.lock().runs[&id].pool.as_ref().expect("a run pool"))
+        };
+        for _ in 0..3 {
+            until(|| on_run(&|pool| pool.try_take().unwrap()));
+        }
+        host.owed.store(true, Ordering::SeqCst);
+        // Time for the broker to wait on the run pool for a slot.
+        std::thread::sleep(Duration::from_millis(500));
+        assert!(on_run(&|pool| pool.give().unwrap()));
+        until(|| host.free().unwrap() == 1);
+        // Another reader of the host pool wins it.
+        assert!(host.lend(&AtomicU32::new(0)).unwrap());
+        std::thread::sleep(Duration::from_millis(500));
+        assert!(on_run(&|pool| pool.give().unwrap()));
+        std::thread::sleep(Duration::from_millis(500));
+        assert_eq!(host.free().unwrap(), 0, "a second slot came back");
+    }
+
+    fn until(done: impl Fn() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !done() {
+            assert!(Instant::now() < deadline, "timed out");
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
 
     #[test]

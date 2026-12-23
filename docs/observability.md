@@ -4,6 +4,7 @@
 
 ```
 pool   32 slots: 21 compiling (4 runs), 6 testing (1 run), 0 withheld   memory 41.2/64 GB, commit 52 %
+sharing on, 93 % of 812 shared crates linked over the last hour
 runs   r17  agent-a64b...  nextest run -p my-crate     test     6 slots  4m12s
        r18  agent-f1c0...  clippy --all-targets        verify   9 slots  1m03s
        r19  agent-a10...   check -p other-crate        attached to r12 (same key)
@@ -42,13 +43,24 @@ are whole seconds since 1970 (UTC); `status` never starts a daemon.
 - `memory`: the governor's last sample, in bytes: `total`, `available`,
   plus `commit_available` on Windows, and the `low_watermark` and
   `high_watermark`; `null` when no daemon answers or memory cannot be read;
+- `sharing`: what is shared of [shared crates](build-store.md#shared-crates):
+  `enabled` (`[store] shared_crates`), `window_s` (3600), and over that
+  window `hits` (crates linked), `misses` (crates compiled to be shared) and
+  `top_reason`, `{"reason": "no entry", "count": 2}`: the most frequent
+  reason of the `misses`, `null` without any. The client fills it in from its
+  configuration and the logs of the stores heli manages and of the one that
+  serves the working directory, with or without a daemon; absent
+  when the configuration cannot be read. The text form is the `sharing`
+  line: `sharing off`, or `sharing on, …`;
 - `runs`: one entry per run, with `id`, `worktree` (the nearest directory
   holding `.git`, else the working directory), `argv`, `class`, `priority`
   (`interactive`, `normal` or `background`, [host pool](host-pool.md); the text form shows it when
   not `normal`; `background` also for a run demoted for having no client,
   [runs](runs.md) "Detach"), `phase`
   (running for a run of one phase; waiting, an explicit exec waiting for its
-  command slot ([runs](runs.md)), its command not started; building, testing,
+  command slot ([runs](runs.md)), its command not started; memory, a run
+  waiting for memory to recover ([host pool](host-pool.md)), its command not
+  started; building, testing,
   done; `unknown` for
   a newer daemon's phase the client does not know), `slots` (the
   host pool's slots it uses: lent to its run pool and not free there, plus
@@ -127,6 +139,9 @@ drains and evictions, and `cargo heli gc --dry-run`.
   `low_watermark`;
 - `return`: `slots`, `available`, `commit_available` and `high_watermark`;
 - `top-up` and `drain`: `slots`, `free` (after it) and `target`;
+- `out-of-commit`, when a run failed for want of memory
+  ([failure modes](failure-modes.md)): `run`, and the least `available` and
+  `commit_available` (bytes, `null` without a figure) sampled while it ran;
 - `command-slot`, when an explicit exec waited at least 100 ms for its one
   command slot, or ran without one after 5 s: `run`, `acquired` and `wait_ms`;
 - `loans`, when a run ends: `run`, `loans` (slots lent to its run pool),

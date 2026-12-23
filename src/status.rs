@@ -148,6 +148,10 @@ pub struct Status {
     /// absent when 0 or from an older daemon.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub external_slots: Option<u32>,
+    /// Whether crates are shared, and how often one was linked lately. The
+    /// client fills it in, from its configuration and the stores' logs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sharing: Option<crate::sharing::Recent>,
 }
 
 /// A daemon that handed over and serves its runs to their end
@@ -540,6 +544,9 @@ pub enum Phase {
     /// An explicit exec waiting for its command slot; its command has not
     /// started.
     Waiting,
+    /// A run waiting for memory to come back above the low watermark while
+    /// another is in flight; its command has not started.
+    Memory,
     /// A test run building its tests.
     Building,
     /// A test run waiting for its test slots, then running its tests.
@@ -557,6 +564,7 @@ impl Phase {
         match self {
             Self::Running => "running",
             Self::Waiting => "waiting",
+            Self::Memory => "memory",
             Self::Building => "building",
             Self::Testing => "testing",
             Self::Done => "done",
@@ -581,6 +589,7 @@ impl Status {
             retiring: Vec::new(),
             top_up_blocked: None,
             external_slots: None,
+            sharing: None,
         }
     }
 
@@ -669,6 +678,9 @@ impl Status {
                 gigabytes(memory.low_watermark),
                 gigabytes(memory.high_watermark)
             ));
+        }
+        if let Some(sharing) = &self.sharing {
+            text.push_str(&sharing.text());
         }
         if self.runs.is_empty() {
             text.push_str("runs    none\n");
@@ -814,6 +826,7 @@ fn run_line(label: &str, run: &Run, age: &dyn Fn(u64) -> u64) -> String {
     };
     let mut state = match &run.exit {
         Some(exit) => format!("{}, {}", run.phase.name(), exit.describe()),
+        None if run.phase == Phase::Memory => format!("waiting for memory, {clients}"),
         None if run.waiting_for.is_empty() => {
             format!("{}, {clients}", run.phase.name())
         }

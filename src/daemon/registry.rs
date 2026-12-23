@@ -277,6 +277,8 @@ struct Entry {
     detached_cancel: Option<Detached>,
     /// The runs of retiring daemons it waits for.
     elsewhere: Vec<Elsewhere>,
+    /// Whether it may start its command ([`Registry::begin`]).
+    begun: bool,
     state: State,
 }
 
@@ -556,6 +558,7 @@ impl Registry {
                 cancelled: false,
                 detached_cancel: None,
                 elsewhere: Vec::new(),
+                begun: false,
                 state: State::Telling,
             },
         );
@@ -677,6 +680,22 @@ impl Registry {
                 entry.elsewhere.clone_from(&held);
             }
         }
+    }
+
+    /// Lets run `id` start its command, unless memory is `short` and another
+    /// run that began is in flight: then `false`, and it asks again later. A
+    /// nested run always begins, since its parent waits for it.
+    pub fn begin(&self, id: RunId, short: bool) -> bool {
+        let mut inner = self.lock();
+        let others = inner
+            .runs
+            .iter()
+            .any(|(&other, entry)| other != id && entry.begun && entry.state.in_flight());
+        let Some(entry) = inner.runs.get_mut(&id) else {
+            return true;
+        };
+        entry.begun = entry.begun || !short || entry.nested || !others;
+        entry.begun
     }
 
     /// Whether `cargo heli cancel` asked for run `id`'s end.

@@ -146,7 +146,12 @@ rather than attach to the old one.
 
 **Starting on demand.** When no daemon answers, the client starts one, and
 any client falls back to running the command directly when the daemon does
-not start, listen or answer within 5 s.
+not start, listen or answer within 5 s. A daemon it started that still runs
+gets up to 30 s to listen: on a loaded host a debug or busy daemon can take
+longer than 5 s, and giving up then would run the command outside the pool
+when the host is busiest (and fail `self-upgrade`). Once the process it
+watches has exited, or when the registration started the daemon and there
+is nothing to watch, the 5 s hold.
 
 - The client starts `cargo heli daemon --detach`, which starts the daemon and
   exits once it listens. The daemon's parent is then gone, so no tree walk

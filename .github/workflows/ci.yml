@@ -32,6 +32,10 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.99.0
+      # tests/shared_crates.rs has a test of a `cargo heli nextest run`.
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest
       - name: Check all targets on the minimum supported Rust
         run: cargo +1.99.0 check --all-targets --locked
       # Cargo's build directory layout changed in 1.100, and the test job

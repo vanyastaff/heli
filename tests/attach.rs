@@ -379,7 +379,7 @@ fn a_different_command_starts_a_run_of_its_own() {
     for call in calls {
         let output = finish(call);
         assert_success(&output, "cargo heli exec");
-        let stderr = support::without_footer(&output.stderr);
+        let stderr = support::without_footer_or_slot_note(&output.stderr);
         assert_eq!(stderr, "echo-args: stderr\n", "no notice");
         ids.push(support::split_footer(&output.stderr).1.run);
     }

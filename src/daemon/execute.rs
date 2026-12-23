@@ -30,6 +30,7 @@ use std::time::{Duration, Instant};
 
 use super::live::Live;
 use super::tree::{self, Tree};
+use crate::exhaustion::Scan;
 use crate::protocol::{Channel, RunRequest};
 use crate::run_id::RunId;
 use crate::runlog::Recorder;
@@ -62,6 +63,16 @@ pub const COMMAND_POOL_VAR: &str = "HELI_COMMAND_POOL";
 /// starts does not inherit it.
 pub const COMMAND_SLOT_VAR: &str = "HELI_COMMAND_SLOT";
 
+/// What a run tells the wrapper of shared crates (`crate::crates`).
+#[derive(Debug, Clone, Copy)]
+pub struct Sharing<'a> {
+    /// Its workspace and the state of its sources, where the workspace's
+    /// own crates are shared.
+    pub members: Option<&'a crate::crates::Members>,
+    /// Where its processes record what they did (`crate::sharing`).
+    pub tally: Option<&'a Path>,
+}
+
 /// Starts run `id`'s process with the command line `argv` (the request's,
 /// or one a phase of the run derives from it), drawing from the jobserver
 /// `makeflags` names, as the first of a process tree of its own
@@ -73,7 +84,7 @@ pub fn spawn(
     makeflags: &OsStr,
     roots: &[PathBuf],
     command_pool: Option<&OsStr>,
-    members: Option<&crate::crates::Members>,
+    sharing: Sharing<'_>,
 ) -> io::Result<(Child, Tree)> {
     let cwd = request.cwd();
     keep_sccache_server(request, &cwd);
@@ -117,8 +128,12 @@ pub fn spawn(
         .env_remove(crate::crates::ROOT_VAR)
         .env_remove(crate::crates::TREE_VAR)
         .env_remove(crate::crates::STAMP_VAR)
-        .env_remove(crate::crates::STAMPED_VAR);
-    if let Some(members) = members {
+        .env_remove(crate::crates::STAMPED_VAR)
+        .env_remove(crate::sharing::TALLY_VAR);
+    if let Some(tally) = sharing.tally {
+        command.env(crate::sharing::TALLY_VAR, tally);
+    }
+    if let Some(members) = sharing.members {
         command
             .env(crate::crates::ROOT_VAR, &members.root)
             .env(crate::crates::TREE_VAR, &members.tree);
@@ -284,7 +299,12 @@ enum Event {
 /// Records the run's output in `record`, and adds it to `live` for its
 /// clients, until the run is over (see the module docs); returns how it
 /// ended.
-pub fn pump(mut child: Child, record: &mut Recorder<'_>, live: &Live) -> io::Result<ExitStatus> {
+pub fn pump(
+    mut child: Child,
+    record: &mut Recorder<'_>,
+    live: &Live,
+    scan: &mut Scan,
+) -> io::Result<ExitStatus> {
     let (events, received) = mpsc::sync_channel(16);
     let mut open = 0;
     for (channel, pipe) in [
@@ -326,6 +346,7 @@ pub fn pump(mut child: Child, record: &mut Recorder<'_>, live: &Live) -> io::Res
         };
         match event {
             Some(Event::Output(channel, bytes)) => {
+                scan.output(channel, &bytes);
                 let recorded = record.output(channel, &bytes);
                 live.append(channel, bytes, recorded);
                 if let Some(limit) = limit {

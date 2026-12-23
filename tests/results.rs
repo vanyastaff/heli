@@ -184,9 +184,12 @@ impl Verifier {
 
 /// Runs `command`, which must exit 0, and tells whether it was a hit.
 fn outcome(command: &mut Command) -> Outcome {
-    let output = command.output().expect("run heli");
-    assert_success(&output, "cargo heli");
-    if hit_line(&output).is_some() {
+    outcome_of(&command.output().expect("run heli"))
+}
+
+fn outcome_of(output: &Output) -> Outcome {
+    assert_success(output, "cargo heli");
+    if hit_line(output).is_some() {
         Outcome::Hit
     } else {
         assert!(
@@ -854,9 +857,21 @@ fn the_same_inputs_give_a_hit() {
 fn no_cache_runs_and_records_a_pass() {
     let verifier = Verifier::new();
     let forced = || verifier.heli(&["--no-cache", "check"]);
-    assert_eq!(outcome(&mut forced()), Outcome::Ran);
-    assert_eq!(outcome(&mut verifier.check()), Outcome::Hit, "recorded");
-    assert_eq!(outcome(&mut forced()), Outcome::Ran, "forced again");
+    let first = forced().output().expect("run heli");
+    let said = text(&first.stderr);
+    assert_eq!(outcome_of(&first), Outcome::Ran, "{said}");
+    assert_eq!(
+        outcome(&mut verifier.check()),
+        Outcome::Hit,
+        "recorded; the forced run said: {said}"
+    );
+    let again = forced().output().expect("run heli");
+    assert_eq!(
+        outcome_of(&again),
+        Outcome::Ran,
+        "forced again: {}",
+        text(&again.stderr)
+    );
 }
 
 /// Disabling saved results still inventories sources for live sharing.

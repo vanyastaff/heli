@@ -71,6 +71,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use crate::class::Class;
 use crate::config::Config;
+use crate::exhaustion::{RAN_OUT, Scan, Signs};
 use crate::ipc::{self, Stream};
 use crate::locations::Locations;
 use crate::pool::broker::{Broker, Loans};
@@ -82,7 +83,7 @@ use crate::{clock, nesting, session, worktree};
 
 use crate::run_id::RunId;
 use events::Events;
-use governor::Governor;
+use governor::{Governor, Lows};
 use key::Key;
 use live::Live;
 use registry::{Admission, Attached, Command, Elsewhere, Registry, RunIds, Same};
@@ -109,6 +110,9 @@ const TEST_SLOT_WAIT: Duration = Duration::from_secs(5);
 /// jobserver-aware program, an arbitrary command cannot take a token itself,
 /// so the daemon holds one for it. It still runs after this wait (G1).
 const EXEC_SLOT_WAIT: Duration = Duration::from_secs(5);
+
+/// How often a run waiting for memory asks again.
+const MEMORY_LOOK: Duration = Duration::from_millis(100);
 
 /// Do not print an exec's slot acquisition for a sub-notice wait.
 const EXEC_WAIT_NOTICE: Duration = Duration::from_millis(100);
@@ -239,6 +243,10 @@ pub fn main() -> ! {
             owner::wait_for_exit(owner);
             daemon.orphaned(owner)
         });
+    }
+    // A test makes the daemon as slow to listen as one on a loaded host.
+    if let Some(delay) = config.seam().start_delay_ms {
+        std::thread::sleep(Duration::from_millis(delay));
     }
     // Listening last: a client that finds the endpoint finds the daemon
     // ready to accept it.
@@ -912,26 +920,23 @@ impl Daemon {
         // the worktree may have changed too, so it is computed again first,
         // and the run takes the clients of the key it now has. Its snapshot
         // of the tree is the one the run starts on.
-        let keep = known.is_some();
-        let admitted = self.results.admitted(request, known);
-        if (!keep || request.cache == crate::protocol::Cache::Refresh)
-            && let Admitted::Run { key, .. } = &admitted
-        {
-            self.registry.keyed(id, key.as_ref(), request.cache);
-        }
-        let key = match admitted {
-            Admitted::Passed(passed) => {
-                self.registry.abandon(id);
-                live.end(passed.reply());
-                return;
-            }
-            Admitted::Run { key, note } => {
-                if let Some(note) = note {
-                    live.note(&note);
-                }
-                key
-            }
+        let Some(mut key) = self.admit(id, request, live, known) else {
+            return;
         };
+        // After the lookup, so that a cached pass never waits for memory.
+        let waited = self.wait_for_memory(id, live);
+        if self.registry.cancelled(id) {
+            let exit = self.registry.end(id, NEVER_STARTED, None);
+            live.end(Reply::exited(exit));
+            return;
+        }
+        if waited {
+            // Keyed again, like any run that waited.
+            let Some(again) = self.admit(id, request, live, None) else {
+                return;
+            };
+            key = again;
+        }
         // A worktree without a build directory may get a recycled one,
         // which must be in place before cargo starts
         // (docs/build-store.md#recycling).
@@ -947,6 +952,8 @@ impl Daemon {
                 rerun_of: request.rerun_of.clone(),
             });
         }
+        let watch = self.governor.watch();
+        let mut scan = Scan::default();
         let (makeflags, error) = self.broker.open(id, request.priority);
         if let Some(error) = error {
             self.log.write(&format!(
@@ -967,26 +974,50 @@ impl Daemon {
         let members = key
             .as_ref()
             .and_then(|key| crate::crates::Members::of(request, &key.snapshot));
+        // Where this run's wrapper processes record what they shared.
+        let tally = request
+            .var(crate::crates::VAR)
+            .is_some_and(|value| value == "1")
+            .then(|| self.runlog.tally(id));
         let mut run = Execution {
             request,
             epoch,
             id,
             makeflags: &makeflags,
             command_slot,
-            members: members.as_ref(),
+            sharing: execute::Sharing {
+                members: members.as_ref(),
+                tally: tally.as_deref(),
+            },
             live,
             record: &mut record,
+            scan: &mut scan,
         };
         let plan = test_run::plan(request);
         let ended = match &plan {
             None => self.phase(&mut run, &request.argv()),
             Some(plan) => self.test(&mut run, plan),
         };
+        if let Some(summary) = tally
+            .as_deref()
+            .and_then(|tally| crate::sharing::Tally::take(tally).summary())
+        {
+            let line = format!("cargo-heli: {id}: {summary}\n");
+            let recorded = record.output(Channel::Stderr, line.as_bytes());
+            live.append(Channel::Stderr, line.into_bytes(), recorded);
+        }
         let mut saturated = false;
         if let Some(detached) = self.registry.detached_cancel(id) {
             let line = detached::record_line(id, detached);
             let recorded = record.output(Channel::Stderr, line.as_bytes());
             live.append(Channel::Stderr, line.into_bytes(), recorded);
+        }
+        if let Ok((code, signal)) = &ended
+            && (*code != 0 || signal.is_some())
+            && !self.registry.cancelled(id)
+        {
+            let signs = scan.signs().and(Signs::of_exit(*code));
+            self.name_exhaustion(id, signs, watch.lows(), &mut record, live);
         }
         if let Some(loans) = self.broker.close(id) {
             saturated = loans.saturated;
@@ -1028,6 +1059,87 @@ impl Daemon {
         {
             self.record_timeouts(id);
         }
+    }
+
+    /// Waits, before run `id` starts its command, while memory holds new
+    /// runs ([`Governor::holds_runs`]) and another run is in flight; whether
+    /// it waited. A cancelled run stops waiting.
+    fn wait_for_memory(&self, id: RunId, live: &Live) -> bool {
+        let mut waited = false;
+        while !self.registry.begin(id, self.governor.holds_runs()) && !self.registry.cancelled(id) {
+            if !waited {
+                waited = true;
+                self.registry.set_phase(id, Phase::Memory);
+                live.note(
+                    "waiting for memory: it is below the low watermark, and another run is \
+                     in flight",
+                );
+            }
+            std::thread::sleep(MEMORY_LOOK);
+        }
+        if waited {
+            self.registry.set_phase(id, Phase::Running);
+        }
+        waited
+    }
+
+    /// Looks run `id`'s key up, `known` if it keeps one, else computed anew:
+    /// another run may have passed with the same key meanwhile. The key it
+    /// runs under; `None` when it passed already, and has ended.
+    fn admit(
+        &self,
+        id: RunId,
+        request: &RunRequest,
+        live: &Live,
+        known: Option<Key>,
+    ) -> Option<Option<Key>> {
+        let keep = known.is_some();
+        let admitted = self.results.admitted(request, known);
+        if (!keep || request.cache == crate::protocol::Cache::Refresh)
+            && let Admitted::Run { key, .. } = &admitted
+        {
+            self.registry.keyed(id, key.as_ref(), request.cache);
+        }
+        match admitted {
+            Admitted::Passed(passed) => {
+                self.registry.abandon(id);
+                live.end(passed.reply());
+                None
+            }
+            Admitted::Run { key, note } => {
+                if let Some(note) = note {
+                    live.note(&note);
+                }
+                Some(key)
+            }
+        }
+    }
+
+    /// Says that run `id`, which failed showing `signs` while memory was as
+    /// `lows` tells, ran out of it, if it did: on its stderr, at the end, and
+    /// in the event log.
+    fn name_exhaustion(
+        &self,
+        id: RunId,
+        signs: Signs,
+        lows: Lows,
+        record: &mut Recorder<'_>,
+        live: &Live,
+    ) {
+        if !(signs.certain || lows.pressed && signs.possible) {
+            return;
+        }
+        let line = exhaustion_line(lows, signs.certain);
+        let recorded = record.output(Channel::Stderr, line.as_bytes());
+        live.append(Channel::Stderr, line.into_bytes(), recorded);
+        self.events.record(
+            "out-of-commit",
+            serde_json::json!({
+                "run": id.to_string(),
+                "available": lows.available,
+                "commit_available": lows.commit_available,
+            }),
+        );
     }
 
     /// Takes the command slot of explicit exec `id`, if it needs one, and
@@ -1140,7 +1252,7 @@ impl Daemon {
             run.makeflags,
             &roots,
             command_pool,
-            run.members,
+            run.sharing,
         )
         .map_err(|error| Reply::SpawnFailed {
             not_found: error.kind() == std::io::ErrorKind::NotFound,
@@ -1159,7 +1271,7 @@ impl Daemon {
             self.log
                 .write(&format!("cannot cancel {}: {error}", run.id));
         }
-        Ok(match execute::pump(child, run.record, run.live) {
+        Ok(match execute::pump(child, run.record, run.live, run.scan) {
             Ok(status) => exited(status),
             Err(error) => {
                 self.log
@@ -1186,9 +1298,10 @@ impl Daemon {
                 id: run.id,
                 makeflags: run.makeflags,
                 command_slot: run.command_slot,
-                members: run.members,
+                sharing: run.sharing,
                 live: run.live,
                 record: &mut *run.record,
+                scan: &mut *run.scan,
             };
             let built = self.phase(&mut phase, &build.argv())?;
             if built.0 != 0 {
@@ -1215,9 +1328,12 @@ impl Daemon {
             id: run.id,
             makeflags: run.makeflags,
             command_slot: run.command_slot,
-            members: run.members,
+            sharing: run.sharing,
             live: run.live,
             record: &mut *run.record,
+            // Tests write what they like: only the build's output is looked
+            // at for signs of memory running out.
+            scan: &mut Scan::default(),
         };
         let tested = self.phase(&mut phase, &test.argv());
         self.broker.release_test_slots(run.id);
@@ -1268,6 +1384,7 @@ impl Daemon {
             retiring,
             top_up_blocked: self.governor.blocked(),
             external_slots: external.filter(|&slots| slots > 0),
+            sharing: None,
         }
     }
 
@@ -1533,12 +1650,42 @@ struct Execution<'a, 'r> {
     makeflags: &'a OsStr,
     /// Whether its guardian must keep the host pool alive across daemon loss.
     command_slot: bool,
-    /// Its workspace and the state of its sources, where the workspace's
-    /// own crates are shared.
-    members: Option<&'a crate::crates::Members>,
+    /// What its processes are told of shared crates.
+    sharing: execute::Sharing<'a>,
     /// Its clients follow it here.
     live: &'a Live,
     record: &'a mut Recorder<'r>,
+    /// What its output shows of memory running out.
+    scan: &'a mut Scan,
+}
+
+/// What a run that failed for want of memory says last. Without a `certain`
+/// sign, only that it is the likely cause: a damaged file shows the same.
+fn exhaustion_line(lows: Lows, certain: bool) -> String {
+    let gb = |bytes: u64| format!("{:.1} GB", bytes as f64 / f64::from(1 << 30));
+    let mut seen = Vec::new();
+    if let Some(commit) = lows.commit_available {
+        seen.push(format!("commit {}", gb(commit)));
+    }
+    if let Some(available) = lows.available {
+        seen.push(format!("memory {}", gb(available)));
+    }
+    let seen = if seen.is_empty() {
+        String::new()
+    } else {
+        format!(" (least available during it: {})", seen.join(", "))
+    };
+    if certain {
+        format!(
+            "cargo-heli: {RAN_OUT} during this run; this is not a source error \
+             and the artifacts are not damaged. Run it again.{seen}\n"
+        )
+    } else {
+        format!(
+            "cargo-heli: memory was short during this run; a failure to map a file \
+             or to allocate is likely that. Run it again.{seen}\n"
+        )
+    }
 }
 
 /// The test slots a test run asks for: as many as the threads asked for,

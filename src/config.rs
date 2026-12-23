@@ -11,8 +11,8 @@
 //! bytes = 2147483648   # their total size; default 2 GiB
 //!
 //! [memory]     # the memory governor's watermarks, in megabytes (2^20 bytes)
-//! low_watermark_mb = 6144    # default: the larger of 10 % of RAM and 6 GB
-//! high_watermark_mb = 10240  # default: the low watermark plus 4 GB
+//! low_watermark_mb = 6144    # default: the larger of 10 % of RAM and 6 GB (at most a quarter of RAM)
+//! high_watermark_mb = 10240  # default: the low watermark plus 4 GB (at most an eighth of RAM)
 //!
 //! [event_log]
 //! max_kb = 1024   # the event log's size before it rotates
@@ -73,7 +73,8 @@
 //! **The test seam.** Debug builds also read a `[test]` table ([`Seam`]):
 //! memory figures, and a clock for the memory governor and the eviction
 //! ladder, which tests set instead of the machine's, and the grace periods
-//! of a run without a client (`crate::daemon::detached`). The daemon reads
+//! of a run without a client (`crate::daemon::detached`), and a delay before
+//! the daemon listens (`crate::launch`). The daemon reads
 //! it again each time the governor, the ladder or the watch on detached
 //! runs looks ([`current_seam`]), so a test can change them while it runs.
 //! Release builds ignore the table.
@@ -316,6 +317,9 @@ pub struct Seam {
     /// the pool is contended (`Broker::contended`), in milliseconds; `None`:
     /// `crate::daemon::detached::CANCEL_AFTER`.
     pub detached_cancel_ms: Option<u64>,
+    /// How long the daemon waits, once ready, before it listens, in
+    /// milliseconds: a daemon as slow to start as one on a loaded host.
+    pub start_delay_ms: Option<u64>,
 }
 
 /// Memory figures in megabytes, injected for tests.

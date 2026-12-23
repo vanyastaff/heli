@@ -1457,22 +1457,35 @@ fn the_daemon_evicts_under_the_floor() {
     );
     let workspace = fixture.workspace();
     use_store(&fixture, &workspace);
-    let build = build_in(&fixture, &workspace, "echo-args");
+    // Not `build_in`: the daemon can evict the build directory before its
+    // owner manifest is seen, and this is the store's only build directory.
+    let output = heli_in(
+        &fixture,
+        &workspace,
+        &["build", "--quiet", "-p", "echo-args"],
+    )
+    .output()
+    .expect("run heli build");
+    assert_success(&output, "cargo heli build");
     let evictions = wait_for("the daemon's evictions", || {
         let evictions = fixture.events_named("evict");
         evictions
             .iter()
-            .any(|event| {
-                event["tier"] == 5
-                    && spelled(Path::new(event["path"].as_str().expect("a path")))
-                        == spelled(&build)
-            })
+            .any(|event| event["tier"] == 5)
             .then_some(evictions)
     });
     let whole = evictions
         .iter()
         .position(|event| event["tier"] == 5)
         .expect("the build directory whole");
+    let build = spelled(Path::new(
+        evictions[whole]["path"].as_str().expect("a path"),
+    ));
+    assert_eq!(
+        build.parent().and_then(Path::parent),
+        Some(spelled(&store(&fixture)).as_path()),
+        "a build directory of the store: {evictions:?}"
+    );
     assert_eq!(evictions[whole]["floor"], true, "{evictions:?}");
     let units: Vec<&Value> = evictions
         .iter()

@@ -51,6 +51,7 @@ use std::process::{Command, Stdio};
 use serde::{Deserialize, Serialize};
 
 use crate::crates;
+use crate::sharing::{self, Decision};
 
 /// Set, to `1`, in the environment of a run whose build scripts heli stands
 /// in for (`[store] shared_scripts`).
@@ -253,6 +254,7 @@ impl Run {
             Ok(key) => key,
             Err(why) => {
                 self.note("script-unshared", &why);
+                sharing::record(Decision::Ran);
                 forget_restored(&self.out);
                 return plain(&self.program, args);
             }
@@ -270,6 +272,7 @@ impl Run {
             Err(error) => format!("no lock for its key: {error}"),
         };
         self.note("script-miss", &missed);
+        sharing::record(Decision::Ran);
         self.miss(args, &key)
     }
 
@@ -532,6 +535,7 @@ impl Run {
             // Its last use, for eviction.
             let _ = File::create(entry.join("used"));
             self.note("script-hit", "");
+            sharing::record(Decision::Replayed);
             return Ok(());
         }
         Err(newest.unwrap_or_else(|| "no kept run".to_owned()))

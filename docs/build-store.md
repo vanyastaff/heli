@@ -433,7 +433,11 @@ Safety rules:
   the store is on that is under its floor is a `doctor` warning
   (`store-floor`). When the volume is too full even to rename a victim into
   the trash (`os error 112` on NTFS), the victim is deleted in place, under
-  the same locks. Bare Cargo's compilation locks remain respected, but bare
+  the same leases and cargo locks. On Windows, where the locks inside the
+  victim were let go for the rename, they are taken again first, and a
+  victim a cargo locked meanwhile is left. Everything but the lock files goes
+  first, fingerprints before the rest, so that no cargo builds on a half
+  deleted directory. Bare Cargo's compilation locks remain respected, but bare
   runtime and detached background descendants require explicit integration
   and are not covered by this managed-command guarantee. All processes using
   the same caches must use the same heli version and activity namespace;
@@ -581,7 +585,10 @@ belongs to one live worktree.
   live workspace, where it is: recycling never takes it, and eviction does
   ([eviction](#eviction)). Under the store's lock no other recycler of this heli runs
   meanwhile; the claim also keeps a recycler that takes no lock (an older
-  heli's hook) from taking the directory.
+  heli's hook) from taking the directory. On Unix, which renames a directory
+  from under an open file, the recycler also holds the donor's cargo locks
+  from before the claim through the rename, and leaves a donor a cargo still
+  builds in (one left running in a removed worktree).
 
 **Orphans and eviction** ([eviction](#eviction)), one rule for both. An orphan is unclaimed
 from the first eviction pass that finds its workspace gone: the daemon's,
@@ -868,16 +875,45 @@ in that spelling.
 compilation it shares: `hit`; `miss`, with why the newest entry of its key
 did not serve; `copy`, where a file could not be hard-linked (another
 volume, NTFS's limit of 1023 links); `unshared` and `unpublished`, with
-why. A build script's runs have `script-hit`, `script-miss` and, when a run
+why; `pass`, for a compilation that is not one heli shares (`incremental`,
+`local crate`, …). A build script's runs have `script-hit`, `script-miss` and, when a run
 is not kept, `script-unkept` or `script-unshared`, each with why ([shared
-build scripts](#shared-build-scripts)). It is set aside as `log.1` at 4 MiB. `status` does not summarise it
-yet.
+build scripts](#shared-build-scripts)). It is set aside as `log.1` at 4 MiB.
+
+**What was shared** is said where it is looked for (`src/sharing.rs`):
+
+- **Per run**, a line before the footer, also kept in the run's record
+  (`cargo heli log <run>`): `cargo-heli: r17: shared crates: 790 linked, 12
+  compiled, 21 not shareable (local crate 14, incremental 7)`, followed by
+  `; shared build scripts: 30 replayed, 2 run` where the stand-in was
+  active. A run that compiled nothing has no line, and quiet mode's line on
+  success leaves it to the record. The daemon gives the run a file of its own
+  beside its record (`HELI_SHARED_TALLY`), which each wrapper and stand-in
+  process appends one line to; it reads and removes it when the run ends. A
+  build by a cargo nested in the run is counted with it. A command run
+  directly, without the daemon, has no line.
+- **`status`** says `sharing off`, or how many of the compilations that
+  could be shared over the last hour were linked, from the logs of the
+  stores ([observability](observability.md)).
+- **`doctor`** notes sharing that is off where several worktrees of one
+  repository build in the stores (`sharing-off`), and sharing that linked
+  under 5 % of at least 20 compilations over the last hour, with the most
+  common reason of those compiled (`sharing-misses`). It reads the same
+  stores as `status`.
 
 When rustc, run through the wrapper, fails on a damaged crate file (E0786,
 or "only metadata stub"), the wrapper adds each `--extern` file's size and
 link count to its stderr, to tell what was wrong with it before the next
-build writes it anew (#147). Without the wrapper (`shared_crates` and
+build writes it anew. Where the same stderr names the commit limit, the file
+is not damaged, and the wrapper says the host ran out of commit instead. A
+"failed to mmap" alone does not say so: a torn file may not map either.
+Without the wrapper (`shared_crates` and
 `link_slots` both unset) heli does not see the compiler.
+
+#147 reported E0786 and stub rlib errors in runs with no wrapper: the
+compiler could not map intact files because the host was out of commit
+([failure modes](failure-modes.md)). No change to the store addresses that;
+the hard-link guard added for #147 before its cause was known did not either.
 
 Anything the wrapper cannot do (no hardlinks across volumes, an entry gone
 mid-use) falls back to copying or to rustc itself: sharing can make a

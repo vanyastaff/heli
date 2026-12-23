@@ -50,10 +50,29 @@ Fixes from a review of 0.0.7–0.0.11. After upgrading, run
 - `rustc -vV` is not cached under a rustup proxy; `link_slots` takes its
   slot around the compiler only and says when it cannot work.
 
+- **Host commit exhaustion (#147).** The E0786 "invalid metadata files" and
+  "only metadata stub found" errors of #147 were rustc failing to map
+  intact files when Windows ran out of commit, not damaged artifacts. The
+  memory governor now withholds slots on a saturated pool too (it waits in
+  line with cargo, and takes one back from the run holding the most); a new
+  run waits up to 2 minutes while memory is short and another run is in
+  flight (`status` phase `memory`); a run that fails of it ends with a line
+  saying so, and the shared-crate wrapper no longer asks for a bug report
+  about a "damaged" crate file. The in-place delete on a full volume keeps
+  cargo's locks until the directory is gone, and recycling on Unix holds the
+  donor's locks through the rename.
+- **A daemon slow to start was given up on after 5 s**, and the command ran
+  outside the pool (and `self-upgrade` failed) on loaded hosts. A start now
+  waits up to 30 s while the daemon it launched still runs.
+
 ### Added
 
 - `.crates/log`: one line per shared-crate and shared-script decision (hit,
-  miss, refusal and its reason).
+  miss, refusal and its reason). Each run that used them says, before its
+  footer, how many crates were linked, compiled or not shareable and why;
+  `status` shows whether sharing is on and its hit ratio over the last
+  hour, and `doctor` notes sharing that is off on a host with several
+  worktrees of a repository, or on and linking almost nothing.
 - CI runs the build-store tests on the minimum supported cargo (1.99,
   the old build-directory layout), and releases wait for CI.
 
