@@ -917,6 +917,18 @@ pub fn without_footer(stderr: &[u8]) -> String {
     String::from_utf8_lossy(&split_footer(stderr).0).into_owned()
 }
 
+/// `stderr` without the footer and without the daemon's note of when an
+/// exec got its command slot: a loaded host can hold a call past the 0.1 s
+/// after which the daemon prints it, however many slots are free. The note
+/// comes from the daemon, so it is no fallback warning.
+pub fn without_footer_or_slot_note(stderr: &[u8]) -> String {
+    without_footer(stderr)
+        .lines()
+        .filter(|line| !line.contains(": got a command slot after "))
+        .map(|line| format!("{line}\n"))
+        .collect()
+}
+
 /// Copies the program at `from` to `to`, to run it from there.
 ///
 /// On Unix another process (`cp`) writes the copy. Written here, the copy

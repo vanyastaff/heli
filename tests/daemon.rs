@@ -209,7 +209,7 @@ fn many_calls_at_once_all_reach_the_daemon() {
             assert_success(&output, "cargo heli exec");
             assert_eq!(text(&output.stdout), format!("arg: \"{index}\"\n"));
             assert_eq!(
-                support::without_footer(&output.stderr),
+                support::without_footer_or_slot_note(&output.stderr),
                 "echo-args: stderr\n",
                 "call {index} {wave} ran through the daemon"
             );
