@@ -9,8 +9,10 @@
 //!
 //! - **Withhold.** Below the low watermark (available physical memory or,
 //!   on Windows, available commit), it takes one free slot out of the pool
-//!   and holds it, leaving the pool at least one slot. Running jobs are never
-//!   interrupted: it only takes slots that are free.
+//!   and holds it, leaving the pool at least one slot. With no slot free it
+//!   waits for one in line with the pool's processes ([`Line`]), and the
+//!   broker takes one back from a run for it. Running jobs are never
+//!   interrupted.
 //! - **Return.** Above the high watermark (both figures), it gives every
 //!   withheld slot back. Between the two, nothing changes: the gap keeps it
 //!   from swinging back and forth.
@@ -19,6 +21,10 @@
 //!   processes took with them when they died. While slots are missing and
 //!   the pool is not quiet, `status` says what keeps it so.
 //!
+//! It also says whether memory is short now ([`Governor::pressed`]), which
+//! new runs wait out, and keeps the least memory seen since a run started
+//! ([`Watch`]), which tells a run that failed for want of it.
+//!
 //! Each of these goes to the event log (`super::events`). `status` shows a
 //! sample once the governor has acted on it.
 //!
@@ -26,13 +32,14 @@
 //! test seam's, as are the memory figures (`crate::config::Seam`).
 
 use std::path::PathBuf;
-use std::sync::{Mutex, PoisonError};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
 use crate::config::{Config, MemoryConfig, Seam};
-use crate::pool::{Adjustment, Holders, Pool};
+use crate::pool::{Adjustment, Holders, Line, Pool};
 use crate::{clock, config, memory, status};
 
 use super::Log;
@@ -68,6 +75,43 @@ pub struct Governor {
     /// Why the pool is short of its target and cannot be topped up, for
     /// `status`.
     blocked: Mutex<Option<status::TopUpBlocked>>,
+    /// Whether the last sample was below the low watermark.
+    low: AtomicBool,
+    /// Its clock at its last look: milliseconds.
+    clock: AtomicU64,
+    /// The watches of the runs in flight.
+    watches: Mutex<Vec<Weak<Mutex<Lows>>>>,
+}
+
+/// The least memory seen while a [`Watch`] was kept.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Lows {
+    /// Available physical memory, in bytes; `None` without a sample.
+    pub available: Option<u64>,
+    /// Available commit, where the machine has a figure.
+    pub commit_available: Option<u64>,
+    /// Whether a sample was below the low watermark.
+    pub pressed: bool,
+}
+
+impl Lows {
+    fn see(&mut self, available: u64, commit_available: Option<u64>, pressed: bool) {
+        let least = |seen: Option<u64>, now: u64| Some(seen.map_or(now, |seen| seen.min(now)));
+        self.available = least(self.available, available);
+        if let Some(commit) = commit_available {
+            self.commit_available = least(self.commit_available, commit);
+        }
+        self.pressed |= pressed;
+    }
+}
+
+/// Watches memory for a run ([`Governor::watch`]), until dropped.
+pub struct Watch(Arc<Mutex<Lows>>);
+
+impl Watch {
+    pub fn lows(&self) -> Lows {
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
 }
 
 impl Governor {
@@ -84,6 +128,9 @@ impl Governor {
             seam,
             memory: Mutex::new(None),
             blocked: Mutex::new(None),
+            low: AtomicBool::new(false),
+            clock: AtomicU64::new(0),
+            watches: Mutex::new(Vec::new()),
         })
     }
 
@@ -94,6 +141,55 @@ impl Governor {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clone()
+    }
+
+    /// Whether memory was below the low watermark at the last sample.
+    pub fn pressed(&self) -> bool {
+        self.low.load(Ordering::SeqCst)
+    }
+
+    /// Its clock at its last look: milliseconds.
+    pub fn clock_ms(&self) -> u64 {
+        self.clock.load(Ordering::SeqCst)
+    }
+
+    /// Watches memory from the last sample on.
+    pub fn watch(&self) -> Watch {
+        let mut lows = Lows::default();
+        if let Some(memory) = self.memory() {
+            lows.see(memory.available, memory.commit_available, self.pressed());
+        }
+        let lows = Arc::new(Mutex::new(lows));
+        self.watches
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(Arc::downgrade(&lows));
+        Watch(lows)
+    }
+
+    /// Takes in `sample`: whether memory is short, and the watches.
+    fn observe(&self, sample: Option<&memory::Sample>) {
+        let pressed = sample.is_some_and(|sample| {
+            Watermarks::new(&self.config, sample.total).is_ok_and(|marks| marks.pressed(sample))
+        });
+        self.low.store(pressed, Ordering::SeqCst);
+        let Some(sample) = sample else {
+            return;
+        };
+        self.watches
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .retain(|watch| {
+                let Some(lows) = watch.upgrade() else {
+                    return false;
+                };
+                lows.lock().unwrap_or_else(PoisonError::into_inner).see(
+                    sample.available,
+                    sample.commit_available,
+                    pressed,
+                );
+                true
+            });
     }
 
     /// Why slots are missing from the pool that cannot be given back yet, as
@@ -113,7 +209,7 @@ impl Governor {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn run(
         &self,
-        pool: &Pool,
+        pool: &Arc<Pool>,
         events: &Events,
         log: &Log,
         lent: impl Fn() -> u32,
@@ -127,9 +223,16 @@ impl Governor {
         let mut last_sample: Option<u64> = None;
         let mut quiet_since: Option<u64> = None;
         let mut unreadable = false;
+        // Made the first time a slot is to be withheld and none is free.
+        let mut line: Option<Arc<Line>> = None;
+        // The figures and low watermark of the last pressed sample.
+        let mut pressed_at = Value::Null;
         loop {
             // The pool is a new daemon's after a handover: it governs it.
-            while handed_over.load(std::sync::atomic::Ordering::SeqCst) {
+            while handed_over.load(Ordering::SeqCst) {
+                if let Some(line) = &line {
+                    line.leave();
+                }
                 std::thread::sleep(Duration::from_secs(3600));
             }
             if let Some(current) = config::current_seam(&self.config_file) {
@@ -138,6 +241,18 @@ impl Governor {
             let now = seam.clock_ms.unwrap_or_else(|| {
                 u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)
             });
+            self.clock.store(now, Ordering::SeqCst);
+            match line.as_ref().map(|line| line.got()) {
+                Some(Ok(Some(withheld))) => events.record(
+                    "withhold",
+                    with(pressed_at.clone(), json!({"withheld": withheld})),
+                ),
+                Some(Err(error)) => {
+                    log.write(&format!("cannot wait for a slot to withhold: {error}"));
+                    line = None;
+                }
+                Some(Ok(None)) | None => {}
+            }
             match pool.drain(&lent) {
                 Ok(Some(drain)) => events.record("drain", adjustment(drain)),
                 Ok(None) => {}
@@ -146,8 +261,9 @@ impl Governor {
             if last_sample.is_none_or(|last| now >= last.saturating_add(SAMPLE)) {
                 last_sample = Some(now);
                 let sample = read(&seam);
+                self.observe(sample.as_ref().ok());
                 if let Ok(sample) = &sample {
-                    self.govern(sample, pool, events, log);
+                    self.govern(sample, pool, &mut line, &mut pressed_at, events, log);
                 }
                 let now_held = look(pool, &direct_runs, &known_holders);
                 quiet_since = now_held.quiet().then(|| quiet_since.unwrap_or(now));
@@ -193,7 +309,15 @@ impl Governor {
     }
 
     /// Withholds a slot, or returns them, as `sample` asks.
-    fn govern(&self, sample: &memory::Sample, pool: &Pool, events: &Events, log: &Log) {
+    fn govern(
+        &self,
+        sample: &memory::Sample,
+        pool: &Arc<Pool>,
+        line: &mut Option<Arc<Line>>,
+        pressed_at: &mut Value,
+        events: &Events,
+        log: &Log,
+    ) {
         // A total that changed (the seam's) can only make the watermarks
         // unusable; the governor then waits for usable ones.
         let Ok(marks) = Watermarks::new(&self.config, sample.total) else {
@@ -204,6 +328,7 @@ impl Governor {
             "commit_available": sample.commit_available,
         });
         if marks.pressed(sample) {
+            *pressed_at = with(figures.clone(), json!({"low_watermark": marks.low}));
             match pool.withhold() {
                 Ok(Some(withheld)) => events.record(
                     "withhold",
@@ -212,10 +337,30 @@ impl Governor {
                         json!({"withheld": withheld, "low_watermark": marks.low}),
                     ),
                 ),
+                // No slot is free: wait for one.
+                Ok(None) if pool.may_withhold() => {
+                    if line.is_none() {
+                        match Line::new(Arc::clone(pool)) {
+                            Ok(made) => *line = Some(made),
+                            Err(error) => {
+                                log.write(&format!("cannot wait for a slot to withhold: {error}"));
+                            }
+                        }
+                    }
+                    if let Some(line) = line {
+                        line.join();
+                    }
+                }
                 Ok(None) => {}
                 Err(error) => log.write(&format!("cannot withhold a slot: {error}")),
             }
-        } else if marks.relieved(sample) {
+            return;
+        }
+        // Before the withheld slots come back: not to take one of them.
+        if let Some(line) = line {
+            line.leave();
+        }
+        if marks.relieved(sample) {
             match pool.return_withheld() {
                 Ok(0) => {}
                 Ok(returned) => events.record(

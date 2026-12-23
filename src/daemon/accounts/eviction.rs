@@ -145,6 +145,16 @@ impl Accounts {
         if let Some(left) = pass.left_text() {
             lines.push(format!("could not free enough: {left}"));
         }
+        // Each by name: the event log rotates, and this may be all that is
+        // left to tell what a later failure lost (#147).
+        lines.extend(pass.victims.iter().map(|victim| {
+            format!(
+                "evicted {} (tier {}), {}",
+                victim.path.display(),
+                victim.tier.number(),
+                sizes::human(victim.bytes)
+            )
+        }));
         if !pass.victims.is_empty() {
             let freed: u64 = pass.victims.iter().map(|victim| victim.bytes).sum();
             lines.push(format!(

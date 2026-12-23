@@ -48,7 +48,9 @@ are whole seconds since 1970 (UTC); `status` never starts a daemon.
   not `normal`; `background` also for a run demoted for having no client,
   [runs](runs.md) "Detach"), `phase`
   (running for a run of one phase; waiting, an explicit exec waiting for its
-  command slot ([runs](runs.md)), its command not started; building, testing,
+  command slot ([runs](runs.md)), its command not started; memory, a run
+  waiting for memory to recover ([host pool](host-pool.md)), its command not
+  started; building, testing,
   done; `unknown` for
   a newer daemon's phase the client does not know), `slots` (the
   host pool's slots it uses: lent to its run pool and not free there, plus
@@ -127,6 +129,9 @@ drains and evictions, and `cargo heli gc --dry-run`.
   `low_watermark`;
 - `return`: `slots`, `available`, `commit_available` and `high_watermark`;
 - `top-up` and `drain`: `slots`, `free` (after it) and `target`;
+- `out-of-commit`, when a run failed for want of memory
+  ([failure modes](failure-modes.md)): `run`, and the least `available` and
+  `commit_available` (bytes, `null` without a figure) sampled while it ran;
 - `command-slot`, when an explicit exec waited at least 100 ms for its one
   command slot, or ran without one after 5 s: `run`, `acquired` and `wait_ms`;
 - `loans`, when a run ends: `run`, `loans` (slots lent to its run pool),

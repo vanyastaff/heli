@@ -540,6 +540,9 @@ pub enum Phase {
     /// An explicit exec waiting for its command slot; its command has not
     /// started.
     Waiting,
+    /// A run waiting for memory to come back above the low watermark while
+    /// another is in flight; its command has not started.
+    Memory,
     /// A test run building its tests.
     Building,
     /// A test run waiting for its test slots, then running its tests.
@@ -557,6 +560,7 @@ impl Phase {
         match self {
             Self::Running => "running",
             Self::Waiting => "waiting",
+            Self::Memory => "memory",
             Self::Building => "building",
             Self::Testing => "testing",
             Self::Done => "done",
@@ -814,6 +818,7 @@ fn run_line(label: &str, run: &Run, age: &dyn Fn(u64) -> u64) -> String {
     };
     let mut state = match &run.exit {
         Some(exit) => format!("{}, {}", run.phase.name(), exit.describe()),
+        None if run.phase == Phase::Memory => format!("waiting for memory, {clients}"),
         None if run.waiting_for.is_empty() => {
             format!("{}, {clients}", run.phase.name())
         }

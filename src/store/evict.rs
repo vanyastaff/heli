@@ -437,7 +437,7 @@ fn evict(surveyed: &Surveyed, victim: &Victim, now: u64) -> Result<(), String> {
     inner.sort();
     inner.dedup();
     let _outer = hold(&outer)?;
-    let inner = hold(&inner)?;
+    let held = hold(&inner)?;
     if victim.tier == Tier::Crate && crate::crates::linked(&victim.path) {
         return Err("a build directory links it now".to_owned());
     }
@@ -478,16 +478,88 @@ fn evict(surveyed: &Surveyed, victim: &Victim, now: u64) -> Result<(), String> {
         return Err(IN_FLIGHT.to_owned());
     }
     // Windows does not rename a directory with a file open inside.
-    let _inner = (!cfg!(windows)).then_some(inner);
-    match trash::put(&victim.path, &trash) {
-        Ok(_) => Ok(()),
-        // A full volume can refuse even a rename into the trash (NTFS needs
-        // room for it): delete the victim where it is, under the same locks
-        // (#108).
-        Err(error) if disk_full(&error) => remove(&victim.path)
-            .map_err(|error| format!("cannot delete it on a full volume: {error}")),
-        Err(error) => Err(format!("cannot move it into the trash: {error}")),
+    let held = (!cfg!(windows)).then_some(held);
+    let moved = trash::put(&victim.path, &trash).map(drop);
+    dispose(&victim.path, moved, &inner, held, &mut |_| {})
+}
+
+/// Finishes the eviction of `victim`, whose move into the trash ended with
+/// `moved`. `held` are cargo's locks inside it, `locks`, where they were
+/// kept through the move. `removing` is told of each file or directory about
+/// to be deleted in place.
+///
+/// A full volume can refuse even a rename into the trash (NTFS needs room for
+/// it): the victim is then deleted where it is (#108), under cargo's locks,
+/// taken again where the move let them go, so that no cargo builds on what is
+/// half deleted. Everything but the lock files goes first, fingerprints
+/// before the rest, so that nothing left looks built.
+fn dispose(
+    victim: &Path,
+    moved: std::io::Result<()>,
+    locks: &[PathBuf],
+    held: Option<Vec<File>>,
+    removing: &mut dyn FnMut(&Path),
+) -> Result<(), String> {
+    let full = match moved {
+        Ok(()) => return Ok(()),
+        Err(error) if disk_full(&error) => error,
+        Err(error) => return Err(format!("cannot move it into the trash: {error}")),
+    };
+    let held = match held {
+        Some(held) => held,
+        None => hold(locks)?,
+    };
+    let failed = |error| format!("cannot delete it on a full volume ({full}): {error}");
+    if std::fs::symlink_metadata(victim).map_err(failed)?.is_dir() {
+        for fingerprints in fingerprints_in(victim) {
+            removing(&fingerprints);
+            std::fs::remove_dir_all(&fingerprints).map_err(failed)?;
+        }
+        remove_but(victim, locks, removing).map_err(failed)?;
     }
+    drop(held);
+    removing(victim);
+    remove(victim).map_err(failed)
+}
+
+/// The directories of cargo's fingerprints below `dir`, never through a
+/// link: `.fingerprint/`, and `fingerprint/` in the units of the new layout.
+fn fingerprints_in(dir: &Path) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    let mut pending = vec![dir.to_path_buf()];
+    while let Some(dir) = pending.pop() {
+        for child in super::subdirs(&dir) {
+            let name = child.file_name();
+            if name.is_some_and(|name| name == ".fingerprint" || name == "fingerprint") {
+                found.push(child);
+            } else {
+                pending.push(child);
+            }
+        }
+    }
+    found
+}
+
+/// Deletes what is below `dir` but the files of `kept` and the directories
+/// that hold them.
+fn remove_but(
+    dir: &Path,
+    kept: &[PathBuf],
+    removing: &mut dyn FnMut(&Path),
+) -> std::io::Result<()> {
+    for entry in std::fs::read_dir(dir)? {
+        let path = entry?.path();
+        if kept.contains(&path) {
+            continue;
+        }
+        if kept.iter().any(|kept| kept.starts_with(&path)) {
+            remove_but(&path, kept, removing)?;
+        } else {
+            removing(&path);
+            remove(&path)?;
+        }
+    }
+    Ok(())
 }
 
 /// When `victim`, in `surveyed`, last changed, measured now: the whole
@@ -523,7 +595,7 @@ fn remove(path: &Path) -> std::io::Result<()> {
 
 /// Takes every lock in `locks` that exists, without waiting; the error says
 /// which one is held.
-fn hold(locks: &[PathBuf]) -> Result<Vec<File>, String> {
+pub(super) fn hold(locks: &[PathBuf]) -> Result<Vec<File>, String> {
     let mut held = Vec::new();
     for lock in locks {
         match super::try_lock(lock) {
@@ -576,6 +648,66 @@ mod tests {
     use super::*;
     use crate::config::StoreConfig;
     use crate::store::Dir;
+
+    /// On a full volume the victim is deleted where it is with cargo's lock
+    /// held, fingerprints first, and the lock file goes last (#147).
+    #[test]
+    fn a_delete_in_place_keeps_cargos_lock_until_the_rest_is_gone() {
+        let root = crate::test_tmp::tempdir();
+        let victim = root.path().join("build");
+        let profile = victim.join("debug");
+        for dir in [".fingerprint/a", "deps", "build/pkg/0f/fingerprint"] {
+            std::fs::create_dir_all(profile.join(dir)).unwrap();
+        }
+        std::fs::write(profile.join("deps/liba.rlib"), "a").unwrap();
+        std::fs::write(profile.join(".fingerprint/a/lib"), "a").unwrap();
+        let lock = profile.join(".cargo-lock");
+        std::fs::write(&lock, "").unwrap();
+
+        let mut removed = Vec::new();
+        let full = std::io::Error::from(std::io::ErrorKind::StorageFull);
+        dispose(
+            &victim,
+            Err(full),
+            std::slice::from_ref(&lock),
+            None,
+            &mut |path| {
+                if path != victim {
+                    assert!(
+                        matches!(crate::store::try_lock(&lock), Lock::Held),
+                        "cargo could lock while {} goes",
+                        path.display()
+                    );
+                }
+                removed.push(path.file_name().unwrap().to_owned());
+            },
+        )
+        .unwrap();
+
+        assert!(!victim.exists());
+        let mut first: Vec<_> = removed[..2].to_vec();
+        first.sort();
+        assert_eq!(first, [".fingerprint", "fingerprint"]);
+        assert_eq!(removed.last().unwrap(), "build");
+    }
+
+    /// A cargo that locked the victim after the rename failed keeps it.
+    #[test]
+    fn a_locked_victim_is_not_deleted_in_place() {
+        let root = crate::test_tmp::tempdir();
+        let lock = root.path().join(".cargo-lock");
+        std::fs::write(&lock, "").unwrap();
+        let _cargo = hold(std::slice::from_ref(&lock)).unwrap();
+        let full = std::io::Error::from(std::io::ErrorKind::StorageFull);
+        let outcome = dispose(
+            root.path(),
+            Err(full),
+            std::slice::from_ref(&lock),
+            None,
+            &mut |_| panic!("deleted"),
+        );
+        assert!(outcome.unwrap_err().starts_with("busy"));
+    }
 
     /// Eviction that stops at the floor leaves the volume where the next
     /// build takes it under again, and placement moves it away again.

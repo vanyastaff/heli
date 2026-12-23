@@ -186,6 +186,21 @@ pub fn claim(
         let Some(owner) = donor.owner.clone() else {
             continue;
         };
+        // On Unix a directory can be renamed from under a cargo building in
+        // it (one left running in a removed worktree): hold its locks from
+        // here through the rename. Windows refuses such a rename itself, and
+        // would refuse it for the locks too.
+        let _building = if cfg!(windows) {
+            None
+        } else {
+            match super::locks_inside(&donor.path)
+                .map_err(|error| error.to_string())
+                .and_then(|locks| super::evict::hold(&locks))
+            {
+                Ok(held) => Some(held),
+                Err(_) => continue,
+            }
+        };
         // Claimed, the donor names the new workspace, which lives: no other
         // recycler takes it for an orphan from here on, under its old name
         // or its new one.

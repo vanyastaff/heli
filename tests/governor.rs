@@ -897,3 +897,255 @@ fn a_top_up_ignores_the_cargo_that_runs_cargo_heli() {
     std::fs::write(&gate, "").expect("open the gate");
     assert_success(&run.wait_with_output().expect("wait"), "cargo heli build");
 }
+
+/// The slots `status` says are withheld.
+fn withheld(fixture: &Fixture) -> u64 {
+    fixture.status()["pool"]["withheld"]
+        .as_u64()
+        .expect("a withheld count")
+}
+
+/// On a saturated pool with processes waiting, the governor waits in line
+/// with them for the slot it withholds, instead of losing every released one
+/// to them (#147).
+#[test]
+fn governor_withholds_from_a_saturated_pool() {
+    let fixture = Fixture::new("basic");
+    fixture.configure("[pool]\nslots = 2\n");
+    fixture.set_clock(0);
+    fixture.start_daemon();
+    let client = jobserver::Client::open(&fixture.pool());
+    client.take();
+    client.take();
+    sample(&fixture, 2000);
+    assert_eq!(withheld(&fixture), 0, "no slot is free");
+    settle();
+
+    // A cargo that waits after the governor queued.
+    let pool = fixture.pool();
+    let waiting = std::thread::spawn(move || jobserver::Client::open(&pool).wait_and_take());
+    settle();
+    client.give(1);
+    wait_until("the slot is withheld", 10, || withheld(&fixture) == 1);
+    assert!(!waiting.is_finished(), "the governor was first in line");
+    client.give(1);
+    waiting
+        .join()
+        .expect("the waiting cargo gets the next slot");
+    // The governor logs it at its next look.
+    wait_until("the event", 10, || {
+        !fixture.events_named("withhold").is_empty()
+    });
+    let events = fixture.events_named("withhold");
+    assert_eq!(events.len(), 1, "{events:?}");
+    assert_eq!(events[0]["withheld"], 1);
+}
+
+/// Relief ends the governor's wait: the next slot released is not withheld.
+#[test]
+fn relief_ends_the_governors_wait_for_a_slot() {
+    let fixture = Fixture::new("basic");
+    fixture.configure("[pool]\nslots = 2\n");
+    fixture.set_clock(0);
+    fixture.start_daemon();
+    let client = jobserver::Client::open(&fixture.pool());
+    client.take();
+    client.take();
+    sample(&fixture, 2000);
+    settle();
+    sample(&fixture, ABOVE_HIGH);
+    client.give(1);
+    settle();
+    assert_eq!(fixture.status()["pool"], pool(2, 1, 0, 1));
+}
+
+/// The slots of a run's pool never come back to the host pool while its
+/// cargo has work: the governor's wait has the broker take one back.
+#[test]
+fn governor_withholds_a_slot_a_run_holds() {
+    let fixture = Fixture::new("basic");
+    fixture.configure("[pool]\nslots = 4\n");
+    fixture.set_clock(0);
+    fixture.start_daemon();
+    let _run = InFlight::start(&fixture);
+    let id = fixture.runs()[0]["id"].as_str().expect("an id").to_owned();
+    let mut name = fixture.pool();
+    name.push(format!("-{id}"));
+    // A cargo of the run takes what it is lent until the host has no more:
+    // the three slots besides the exec's command slot.
+    let cargo = jobserver::Client::open(&name);
+    for _ in 0..3 {
+        cargo.wait_and_take();
+    }
+    fixture.wait_for_status("a saturated host pool", |status| {
+        status["pool"]["free"] == 0
+    });
+    sample(&fixture, 2000);
+    settle();
+    cargo.give(1);
+    wait_until("the slot is withheld", 10, || withheld(&fixture) == 1);
+}
+
+/// A run `cargo heli exec`s `echo-args`, which appends a line to `starts`
+/// when it starts.
+fn start_marked(fixture: &Fixture, echo: &std::path::Path, starts: &std::path::Path) -> Child {
+    fixture
+        .heli(["exec", "--"])
+        .arg(echo)
+        .env("ECHO_STARTS", starts)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("start heli")
+}
+
+/// While memory is below the low watermark and another run is in flight, a
+/// new run's command waits (#147).
+#[test]
+fn run_waits_for_commit_while_another_is_in_flight() {
+    let fixture = Fixture::new("basic");
+    fixture.configure("[pool]\nslots = 4\n");
+    fixture.set_clock(0);
+    fixture.start_daemon();
+    let echo = fixture.echo_args();
+    let first = InFlight::start(&fixture);
+    sample(&fixture, 2000);
+    let starts = fixture.path("second.starts");
+    let second = start_marked(&fixture, &echo, &starts);
+    fixture.wait_for_status("the second run waits for memory", |status| {
+        support::runs(status)
+            .iter()
+            .any(|run| run["phase"] == "memory")
+    });
+    settle();
+    assert!(!starts.exists(), "the command started under pressure");
+
+    sample(&fixture, ABOVE_HIGH);
+    let output = second.wait_with_output().expect("the second run");
+    assert_success(&output, "the second run");
+    assert!(starts.exists());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("waiting for memory"), "{stderr}");
+    drop(first);
+}
+
+/// The wait for memory is bounded: after ten minutes of the governor's clock
+/// the run starts, whatever the other one does.
+#[test]
+fn a_run_waits_for_memory_at_most_ten_minutes() {
+    let fixture = Fixture::new("basic");
+    fixture.configure("[pool]\nslots = 4\n");
+    fixture.set_clock(0);
+    fixture.start_daemon();
+    let echo = fixture.echo_args();
+    let _first = InFlight::start(&fixture);
+    sample(&fixture, 2000);
+    let starts = fixture.path("second.starts");
+    let second = start_marked(&fixture, &echo, &starts);
+    fixture.wait_for_status("the second run waits for memory", |status| {
+        support::runs(status)
+            .iter()
+            .any(|run| run["phase"] == "memory")
+    });
+    fixture.advance_clock(10 * 60 * 1000);
+    let output = second.wait_with_output().expect("the second run");
+    assert_success(&output, "the second run");
+    assert!(starts.exists());
+}
+
+/// With no other run in flight a run starts whatever the memory: what holds
+/// it may be nothing of heli's.
+#[test]
+fn a_lone_run_starts_despite_pressure() {
+    let fixture = Fixture::new("basic");
+    fixture.set_clock(0);
+    fixture.inject_memory(Memory::available(2000));
+    fixture.start_daemon();
+    let echo = fixture.echo_args();
+    let starts = fixture.path("lone.starts");
+    let output = start_marked(&fixture, &echo, &starts)
+        .wait_with_output()
+        .expect("the run");
+    assert_success(&output, "the lone run");
+    assert!(starts.exists());
+}
+
+/// Runs a command that writes `stderr` and fails, and returns what `cargo
+/// heli` printed on its stderr.
+fn failing_run(fixture: &Fixture, echo: &std::path::Path, stderr: &str) -> String {
+    let script = fixture.path("writes");
+    let writes: String = stderr
+        .lines()
+        .map(|line| format!("err {line}\\n\n"))
+        .collect();
+    std::fs::write(&script, writes).expect("write the script");
+    let output = fixture
+        .heli(["exec", "--"])
+        .arg(echo)
+        .env("ECHO_WRITES", &script)
+        .env("ECHO_EXIT", "101")
+        .output()
+        .expect("run heli");
+    assert_eq!(output.status.code(), Some(101));
+    String::from_utf8_lossy(&output.stderr).into_owned()
+}
+
+const OUT_OF_COMMIT: &str = "cargo-heli: the host ran out of commit during this run";
+
+/// A failed run whose output shows the compiler could not get memory is
+/// named for what it is, and recorded (#147).
+#[test]
+fn failed_run_with_mmap_failure_is_named_out_of_commit() {
+    let fixture = Fixture::new("basic");
+    fixture.start_daemon();
+    let echo = fixture.echo_args();
+
+    let plain = failing_run(&fixture, &echo, "error[E0308]: mismatched types");
+    assert!(!plain.contains(OUT_OF_COMMIT), "{plain}");
+    // A program's own absurd allocation is its own error while memory is
+    // plentiful.
+    let huge = failing_run(
+        &fixture,
+        &echo,
+        "memory allocation of 300647710720 bytes failed",
+    );
+    assert!(!huge.contains(OUT_OF_COMMIT), "{huge}");
+    assert_eq!(fixture.events_named("out-of-commit").len(), 0);
+
+    let mmap = failing_run(
+        &fixture,
+        &echo,
+        "error[E0786]: found invalid metadata files for crate `flui_interaction`\n  \
+         = note: failed to mmap rmeta metadata: 'libflui_interaction-1.rmeta'\n\
+         error: only metadata stub found for `rlib` dependency `test`",
+    );
+    assert!(mmap.contains(OUT_OF_COMMIT), "{mmap}");
+    let paging = failing_run(
+        &fixture,
+        &echo,
+        "error[E0786]: found invalid metadata files\n  = note: failed to map file: The paging \
+         file is too small for this operation to complete. (os error 1455)",
+    );
+    assert!(paging.contains(OUT_OF_COMMIT), "{paging}");
+    let events = fixture.events_named("out-of-commit");
+    assert_eq!(events.len(), 2, "{events:?}");
+    assert_eq!(events[0]["commit_available"], 49_152 * MB, "{events:?}");
+}
+
+/// The signatures that any process may show count once memory was short
+/// during the run.
+#[test]
+fn a_stub_error_is_named_out_of_commit_only_when_memory_was_short() {
+    let fixture = Fixture::new("basic");
+    fixture.set_clock(0);
+    fixture.inject_memory(Memory::available(2000));
+    fixture.start_daemon();
+    wait_for_sample(&fixture, 2000);
+    let echo = fixture.echo_args();
+    let stderr = failing_run(
+        &fixture,
+        &echo,
+        "error: only metadata stub found for `rlib` dependency `test`",
+    );
+    assert!(stderr.contains(OUT_OF_COMMIT), "{stderr}");
+}

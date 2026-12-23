@@ -441,7 +441,11 @@ These are the only waits; nothing else makes a heli run wait for another run.
 6. **The source-state record:** as a run ends, its clients hear the end
    once the record of its build directory is written ([recycling](build-store.md#recycling)), at most 10 s
    later. This waits for no other run.
-7. **Cargo resolution and verification preparation:** Cargo serializes
+7. **Memory:** while memory is below the low watermark, a new run waits for
+   it as long as another run is in flight, at most 10 minutes, or until it is
+   cancelled ([host pool](host-pool.md), "Memory governor"). A nested run
+   never waits.
+8. **Cargo resolution and verification preparation:** Cargo serializes
    dependency resolution on its package-cache lock, including offline runs.
    The full metadata and source inventory of keyed verification modes add
    preparation before compilation; they are not bounded by the scheduler's

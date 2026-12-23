@@ -71,6 +71,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use crate::class::Class;
 use crate::config::Config;
+use crate::exhaustion::{Scan, Signs};
 use crate::ipc::{self, Stream};
 use crate::locations::Locations;
 use crate::pool::broker::{Broker, Loans};
@@ -82,7 +83,7 @@ use crate::{clock, nesting, session, worktree};
 
 use crate::run_id::RunId;
 use events::Events;
-use governor::Governor;
+use governor::{Governor, Lows};
 use key::Key;
 use live::Live;
 use registry::{Admission, Attached, Command, Elsewhere, Registry, RunIds, Same};
@@ -109,6 +110,13 @@ const TEST_SLOT_WAIT: Duration = Duration::from_secs(5);
 /// jobserver-aware program, an arbitrary command cannot take a token itself,
 /// so the daemon holds one for it. It still runs after this wait (G1).
 const EXEC_SLOT_WAIT: Duration = Duration::from_secs(5);
+
+/// The longest, by the governor's clock, a new run waits for memory: no run
+/// waits for another to finish for good (docs/host-pool.md).
+const MEMORY_WAIT: u64 = 10 * 60 * 1000;
+
+/// How often a run waiting for memory asks again.
+const MEMORY_LOOK: Duration = Duration::from_millis(100);
 
 /// Do not print an exec's slot acquisition for a sub-notice wait.
 const EXEC_WAIT_NOTICE: Duration = Duration::from_millis(100);
@@ -907,6 +915,17 @@ impl Daemon {
             live.end(Reply::exited(exit));
             return;
         }
+        // A run that waited for memory is keyed again, like any that waited.
+        let known = if self.wait_for_memory(id, live) {
+            None
+        } else {
+            known
+        };
+        if self.registry.cancelled(id) {
+            let exit = self.registry.end(id, NEVER_STARTED, None);
+            live.end(Reply::exited(exit));
+            return;
+        }
         // Admitted, and done waiting: another run may have passed with the
         // same key meanwhile, so the key is looked up again; after a wait,
         // the worktree may have changed too, so it is computed again first,
@@ -947,6 +966,8 @@ impl Daemon {
                 rerun_of: request.rerun_of.clone(),
             });
         }
+        let watch = self.governor.watch();
+        let mut scan = Scan::default();
         let (makeflags, error) = self.broker.open(id, request.priority);
         if let Some(error) = error {
             self.log.write(&format!(
@@ -976,6 +997,7 @@ impl Daemon {
             members: members.as_ref(),
             live,
             record: &mut record,
+            scan: &mut scan,
         };
         let plan = test_run::plan(request);
         let ended = match &plan {
@@ -987,6 +1009,13 @@ impl Daemon {
             let line = detached::record_line(id, detached);
             let recorded = record.output(Channel::Stderr, line.as_bytes());
             live.append(Channel::Stderr, line.into_bytes(), recorded);
+        }
+        if let Ok((code, signal)) = &ended
+            && (*code != 0 || signal.is_some())
+            && !self.registry.cancelled(id)
+        {
+            let signs = scan.signs().and(Signs::of_exit(*code));
+            self.name_exhaustion(id, signs, watch.lows(), &mut record, live);
         }
         if let Some(loans) = self.broker.close(id) {
             saturated = loans.saturated;
@@ -1028,6 +1057,64 @@ impl Daemon {
         {
             self.record_timeouts(id);
         }
+    }
+
+    /// Waits, before run `id` starts its command, while memory is below the
+    /// low watermark and another run is in flight, at most [`MEMORY_WAIT`];
+    /// whether it waited. A cancelled run stops waiting.
+    fn wait_for_memory(&self, id: RunId, live: &Live) -> bool {
+        let mut since = None;
+        loop {
+            let waited_out = since
+                .is_some_and(|since| self.governor.clock_ms().saturating_sub(since) >= MEMORY_WAIT);
+            if self
+                .registry
+                .begin(id, self.governor.pressed() && !waited_out)
+                || self.registry.cancelled(id)
+            {
+                break;
+            }
+            if since.is_none() {
+                since = Some(self.governor.clock_ms());
+                self.registry.set_phase(id, Phase::Memory);
+                live.note(
+                    "waiting for memory: it is below the low watermark, and another run is \
+                     in flight",
+                );
+            }
+            std::thread::sleep(MEMORY_LOOK);
+        }
+        if since.is_some() {
+            self.registry.set_phase(id, Phase::Running);
+        }
+        since.is_some()
+    }
+
+    /// Says that run `id`, which failed showing `signs` while memory was as
+    /// `lows` tells, ran out of it, if it did: on its stderr, at the end, and
+    /// in the event log.
+    fn name_exhaustion(
+        &self,
+        id: RunId,
+        signs: Signs,
+        lows: Lows,
+        record: &mut Recorder<'_>,
+        live: &Live,
+    ) {
+        if !(signs.certain || lows.pressed && (signs.allocation || signs.possible)) {
+            return;
+        }
+        let line = exhaustion_line(lows);
+        let recorded = record.output(Channel::Stderr, line.as_bytes());
+        live.append(Channel::Stderr, line.into_bytes(), recorded);
+        self.events.record(
+            "out-of-commit",
+            serde_json::json!({
+                "run": id.to_string(),
+                "available": lows.available,
+                "commit_available": lows.commit_available,
+            }),
+        );
     }
 
     /// Takes the command slot of explicit exec `id`, if it needs one, and
@@ -1159,7 +1246,7 @@ impl Daemon {
             self.log
                 .write(&format!("cannot cancel {}: {error}", run.id));
         }
-        Ok(match execute::pump(child, run.record, run.live) {
+        Ok(match execute::pump(child, run.record, run.live, run.scan) {
             Ok(status) => exited(status),
             Err(error) => {
                 self.log
@@ -1189,6 +1276,7 @@ impl Daemon {
                 members: run.members,
                 live: run.live,
                 record: &mut *run.record,
+                scan: &mut *run.scan,
             };
             let built = self.phase(&mut phase, &build.argv())?;
             if built.0 != 0 {
@@ -1218,6 +1306,7 @@ impl Daemon {
             members: run.members,
             live: run.live,
             record: &mut *run.record,
+            scan: &mut *run.scan,
         };
         let tested = self.phase(&mut phase, &test.argv());
         self.broker.release_test_slots(run.id);
@@ -1539,6 +1628,29 @@ struct Execution<'a, 'r> {
     /// Its clients follow it here.
     live: &'a Live,
     record: &'a mut Recorder<'r>,
+    /// What its output shows of memory running out.
+    scan: &'a mut Scan,
+}
+
+/// What a run that failed for want of memory says last.
+fn exhaustion_line(lows: Lows) -> String {
+    let gb = |bytes: u64| format!("{:.1} GB", bytes as f64 / f64::from(1 << 30));
+    let mut seen = Vec::new();
+    if let Some(commit) = lows.commit_available {
+        seen.push(format!("commit {}", gb(commit)));
+    }
+    if let Some(available) = lows.available {
+        seen.push(format!("memory {}", gb(available)));
+    }
+    let seen = if seen.is_empty() {
+        String::new()
+    } else {
+        format!(" (least available during it: {})", seen.join(", "))
+    };
+    format!(
+        "cargo-heli: the host ran out of commit during this run; this is not a source error \
+         and the artifacts are not damaged. Run it again.{seen}\n"
+    )
 }
 
 /// The test slots a test run asks for: as many as the threads asked for,

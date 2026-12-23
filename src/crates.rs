@@ -49,6 +49,7 @@ use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
 
+use crate::exhaustion::Signs;
 use serde::{Deserialize, Serialize};
 
 /// Set, to `1`, in the environment of a run whose `RUSTC_WRAPPER` is heli:
@@ -716,6 +717,7 @@ fn passed_through(rustc: &Path, args: &[OsString]) -> std::io::Result<ExitStatus
     }
     let mut child = command.stderr(Stdio::piped()).spawn()?;
     let mut damaged = false;
+    let mut signs = Signs::default();
     if let Some(stderr) = child.stderr.take() {
         let mut reader = BufReader::new(stderr);
         let mut out = std::io::stderr();
@@ -725,13 +727,14 @@ fn passed_through(rustc: &Path, args: &[OsString]) -> std::io::Result<ExitStatus
             .is_ok_and(|read| read > 0)
         {
             damaged |= names_damage(&line);
+            signs = signs.and(Signs::of(&line));
             let _ = out.write_all(&line);
             line.clear();
         }
     }
     let status = child.wait()?;
     if damaged && !status.success() {
-        report_damage(args);
+        report_damage(args, signs);
     }
     Ok(status)
 }
@@ -769,8 +772,21 @@ fn damage_report(args: &[OsString]) -> String {
     report
 }
 
-fn report_damage(args: &[OsString]) {
-    let _ = std::io::stderr().write_all(damage_report(args).as_bytes());
+/// Says what a compilation that named damaged crate files (see
+/// [`names_damage`]) ran into: where its `signs` say the files could not be
+/// mapped or memory allocated, they are not damaged (#147).
+fn report_damage(args: &[OsString], signs: Signs) {
+    let _ = std::io::stderr().write_all(failure_report(args, signs).as_bytes());
+}
+
+fn failure_report(args: &[OsString], signs: Signs) -> String {
+    if signs.certain || signs.allocation {
+        "cargo-heli: rustc could not map a crate file or allocate memory: the host ran out of \
+         commit. This is not a source error and the crate files are not damaged. Run it again.\n"
+            .to_owned()
+    } else {
+        damage_report(args)
+    }
 }
 
 /// Removes any output of the crate named in `args` in `--out-dir` that has
@@ -1275,6 +1291,7 @@ impl Compilation {
         let mut messages = Vec::new();
         let mut linked: Vec<OsString> = Vec::new();
         let mut damaged = false;
+        let mut signs = Signs::default();
         if let Some(stderr) = child.stderr.take() {
             let mut out = std::io::stderr();
             for line in BufReader::new(stderr).lines() {
@@ -1299,6 +1316,7 @@ impl Compilation {
                     }
                 }
                 damaged |= names_damage(line.as_bytes());
+                signs = signs.and(Signs::of(line.as_bytes()));
                 let _ = writeln!(out, "{line}");
                 messages.push(self.placeheld(&line));
             }
@@ -1309,7 +1327,7 @@ impl Compilation {
         drop(slot);
         if !status.success() {
             if damaged {
-                report_damage(args);
+                report_damage(args, signs);
             }
             return code(status);
         }
@@ -2872,6 +2890,17 @@ mod tests {
         assert!(!second.is_finished(), "one slot was held twice");
         drop(held);
         second.join().unwrap().unwrap();
+    }
+
+    #[test]
+    fn a_crate_file_that_could_not_be_mapped_is_not_reported_as_damaged() {
+        let stderr = br#"{"code":{"code":"E0786"},"children":[{"message":"failed to mmap file: The paging file is too small for this operation to complete. (os error 1455)"}]}"#;
+        assert!(names_damage(stderr));
+        let report = failure_report(&args(&[]), Signs::of(stderr));
+        assert!(report.contains("ran out of commit"), "{report}");
+        assert!(!report.contains("report this"), "{report}");
+        let torn = failure_report(&args(&[]), Signs::of(b"error[E0786]: invalid metadata"));
+        assert!(torn.contains("report this"), "{torn}");
     }
 
     #[test]

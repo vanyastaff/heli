@@ -433,7 +433,11 @@ Safety rules:
   the store is on that is under its floor is a `doctor` warning
   (`store-floor`). When the volume is too full even to rename a victim into
   the trash (`os error 112` on NTFS), the victim is deleted in place, under
-  the same locks. Bare Cargo's compilation locks remain respected, but bare
+  the same leases and cargo locks. On Windows, where the locks inside the
+  victim were let go for the rename, they are taken again first, and a
+  victim a cargo locked meanwhile is left. Everything but the lock files goes
+  first, fingerprints before the rest, so that no cargo builds on a half
+  deleted directory. Bare Cargo's compilation locks remain respected, but bare
   runtime and detached background descendants require explicit integration
   and are not covered by this managed-command guarantee. All processes using
   the same caches must use the same heli version and activity namespace;
@@ -581,7 +585,10 @@ belongs to one live worktree.
   live workspace, where it is: recycling never takes it, and eviction does
   ([eviction](#eviction)). Under the store's lock no other recycler of this heli runs
   meanwhile; the claim also keeps a recycler that takes no lock (an older
-  heli's hook) from taking the directory.
+  heli's hook) from taking the directory. On Unix, which renames a directory
+  from under an open file, the recycler also holds the donor's cargo locks
+  from before the claim through the rename, and leaves a donor a cargo still
+  builds in (one left running in a removed worktree).
 
 **Orphans and eviction** ([eviction](#eviction)), one rule for both. An orphan is unclaimed
 from the first eviction pass that finds its workspace gone: the daemon's,
@@ -876,8 +883,15 @@ yet.
 When rustc, run through the wrapper, fails on a damaged crate file (E0786,
 or "only metadata stub"), the wrapper adds each `--extern` file's size and
 link count to its stderr, to tell what was wrong with it before the next
-build writes it anew (#147). Without the wrapper (`shared_crates` and
+build writes it anew. Where the same stderr says a file could not be mapped
+or memory allocated, the file is not damaged, and the wrapper says the host
+ran out of commit instead. Without the wrapper (`shared_crates` and
 `link_slots` both unset) heli does not see the compiler.
+
+#147 reported E0786 and stub rlib errors in runs with no wrapper: the
+compiler could not map intact files because the host was out of commit
+([failure modes](failure-modes.md)). No change to the store addresses that;
+the hard-link guard added for #147 before its cause was known did not either.
 
 Anything the wrapper cannot do (no hardlinks across volumes, an entry gone
 mid-use) falls back to copying or to rustc itself: sharing can make a

@@ -64,6 +64,12 @@
 //! that lasted [`SATURATED_AFTER`] or more as it ends ([`Spell`]). It also
 //! keeps every run's waits for a lent slot over the last [`WINDOW`].
 //!
+//! **The memory governor's turn.** While it waits for a slot of the host
+//! pool ([`Pool::owed`]), the broker lends none, and takes one back from the
+//! run that uses the most when the host pool has none free: that slot goes
+//! to the governor, which waits in line for it. Each run keeps its implicit
+//! job, so none stops for it.
+//!
 //! The broker counts every slot it takes out of the host pool, and stops
 //! counting it as it gives it back, each as one step under the host pool's
 //! lock ([`Pool::lend`], [`Pool::repay`]): [`Broker::lent`], which the host
@@ -608,7 +614,9 @@ impl Broker {
             }
         }
         let shares = self.shares(state);
-        while let Some(id) = state.next_loan(&shares) {
+        while !self.host.owed()
+            && let Some(id) = state.next_loan(&shares)
+        {
             if !self.host.lend(&self.lent).unwrap_or(false) {
                 break;
             }
@@ -676,7 +684,7 @@ impl Broker {
         let wanted: Vec<(RunId, bool)> = state
             .runs
             .iter()
-            .map(|(&id, run)| (id, self.wants_back(state, run)))
+            .map(|(&id, run)| (id, self.wants_back(state, id, run)))
             .collect();
         for (id, wanted) in wanted {
             let run = state.runs.get_mut(&id).expect("BUG: a run just listed");
@@ -710,10 +718,14 @@ impl Broker {
     /// Whether `run` gives slots back now (Reclaim, in the module docs):
     /// the host pool has no free slot, and another run waits that would use
     /// no more slots for its weight with one more than `run` would with one
-    /// fewer, while `run` uses more than its share.
-    fn wants_back(&self, state: &State, run: &Run) -> bool {
+    /// fewer, while `run` uses more than its share. While the governor
+    /// waits for a slot, the run that uses the most gives it one.
+    fn wants_back(&self, state: &State, id: RunId, run: &Run) -> bool {
         if self.host.free().unwrap_or(0) != 0 {
             return false;
+        }
+        if self.host.owed() {
+            return state.fullest_lent() == Some(id);
         }
         let Some(neediest) = state.neediest_waiting() else {
             return false;
@@ -761,7 +773,7 @@ impl Broker {
             let still_wanted = state
                 .runs
                 .get(&id)
-                .is_some_and(|run| self.wants_back(&state, run));
+                .is_some_and(|run| self.wants_back(&state, id, run));
             // Gone, the run took its pool with it, and the slot.
             let Some(run) = state.runs.get_mut(&id) else {
                 return;
@@ -879,6 +891,16 @@ impl State {
         self.waiting_in_order()
             .first()
             .map(|(_, run)| (run.in_use(), run.weight))
+    }
+
+    /// Of the runs whose processes hold a slot lent to them, the one that
+    /// uses the most, the oldest among equals.
+    fn fullest_lent(&self) -> Option<RunId> {
+        self.runs
+            .iter()
+            .filter(|(_, run)| run.lent > run.free)
+            .max_by_key(|&(&id, run)| (run.in_use(), std::cmp::Reverse(id)))
+            .map(|(&id, _)| id)
     }
 
     /// The run the next free slot of the host pool goes to: the neediest

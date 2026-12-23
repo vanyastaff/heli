@@ -47,6 +47,7 @@ mod dependency_home;
 mod direct;
 mod doctor;
 mod environment;
+mod exhaustion;
 mod gc;
 mod ipc;
 mod launch;

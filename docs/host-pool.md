@@ -268,9 +268,24 @@ nextest's `-E`), short `-p` lists, and `--priority background` for sweeps.
   `CommitLimit − CommitTotal`), Linux `MemAvailable` in `/proc/meminfo`,
   macOS `host_statistics64`.
   - Below the low watermark (default: 10 % of RAM or 6 GB, whichever is
-    larger), it withholds slots: it acquires one per sample from the host pool
-    as they free up, down to 1 slot left. Available commit below the low
-    watermark counts as pressure too.
+    larger), it withholds slots: one per sample, down to 1 slot left.
+    Available commit below the low watermark counts as pressure too.
+  - With no slot free it waits for one in line with the processes on the
+    pool, since a take that never waits loses every released slot to them.
+    Meanwhile the broker lends none and takes one back from the run that
+    uses the most, because a run with work pending never returns a slot by
+    itself. On Windows the semaphore serves its waiters in the order they
+    came (Win32 promises no strict order); on Unix a FIFO promises none, so
+    there it is best effort, and a wait cannot be cancelled: the slot it
+    takes after memory recovers goes straight back.
+  - **Admission.** While the last sample is below the low watermark, a run
+    whose command has not started waits for memory if another run of the
+    daemon has started and not ended (`status` shows its phase as `memory`,
+    and its stderr says so). A run alone starts whatever the memory, because
+    what holds it may be outside heli. A nested run, an attached client and a
+    cached pass never wait. After 10 minutes the run starts anyway.
+  - A run that fails showing that it could not get memory is told so, last on
+    its stderr ([failure modes](failure-modes.md)).
   - Above the high watermark (the low one plus 4 GB), it returns them, all
     at once; available commit, where there is one, must be above it too.
     Between the two nothing changes, so it never swings back and forth.

@@ -75,6 +75,25 @@ impl Client {
         (&self.fifo).read_exact(&mut [0u8]).expect("take a slot");
     }
 
+    /// Takes a slot, waiting in line for one as a cargo does.
+    #[cfg(windows)]
+    pub fn wait_and_take(&self) {
+        use std::os::windows::io::AsRawHandle;
+
+        use windows_sys::Win32::Foundation::WAIT_OBJECT_0;
+        use windows_sys::Win32::System::Threading::{INFINITE, WaitForSingleObject};
+
+        // SAFETY: a semaphore handle with SYNCHRONIZE.
+        let taken = unsafe { WaitForSingleObject(self.semaphore.as_raw_handle(), INFINITE) };
+        assert_eq!(taken, WAIT_OBJECT_0, "wait for a slot");
+    }
+
+    /// Takes a slot, waiting in line for one as a cargo does.
+    #[cfg(unix)]
+    pub fn wait_and_take(&self) {
+        self.take();
+    }
+
     /// Gives `slots` slots to the pool, taken or not.
     #[cfg(windows)]
     pub fn give(&self, slots: i32) {

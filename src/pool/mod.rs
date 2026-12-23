@@ -35,6 +35,10 @@
 //! The counts are snapshots: other processes take and return slots at any
 //! moment.
 //!
+//! **A place in line** ([`Line`]). The memory governor withholds a slot of
+//! a pool with none free by waiting for one, as the processes on the pool
+//! do: a take that never waits loses every released slot to those that wait.
+//!
 //! **Run pools** ([`RunPool`]). Each heli run draws from a jobserver of its
 //! own, named after the host pool and the run (`<pool>-r17`), which starts
 //! with no free slot. The [`broker`] lends it slots from the host pool and
@@ -54,8 +58,8 @@ use windows as platform;
 
 use std::ffi::{OsStr, OsString};
 use std::io;
-use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 
 pub use platform::Waiter;
 
@@ -79,6 +83,8 @@ pub struct Pool {
     /// pool's: every change to the slots counted out of the pool (withheld,
     /// lent) happens under it, with the slot's move.
     withheld: Mutex<u32>,
+    /// Whether the governor waits in line for a slot ([`Line`]).
+    owed: AtomicBool,
 }
 
 /// A non-owning attachment that keeps an existing host pool alive. A command
@@ -122,6 +128,7 @@ impl Pool {
         let pool = Self {
             jobserver,
             withheld: Mutex::new(0),
+            owed: AtomicBool::new(false),
         };
         Ok((pool, opened))
     }
@@ -199,6 +206,29 @@ impl Pool {
     pub fn withhold(&self) -> io::Result<Option<u32>> {
         let mut withheld = self.withheld();
         if *withheld + 1 >= self.jobserver.slots() || self.jobserver.take(1)? == 0 {
+            return Ok(None);
+        }
+        *withheld += 1;
+        Ok(Some(*withheld))
+    }
+
+    /// Whether one more slot may be withheld: the pool keeps at least one.
+    pub fn may_withhold(&self) -> bool {
+        *self.withheld() + 1 < self.jobserver.slots()
+    }
+
+    /// Whether the memory governor waits for a slot: it is the next one
+    /// released that it should get, so none is lent meanwhile.
+    pub fn owed(&self) -> bool {
+        self.owed.load(Ordering::SeqCst)
+    }
+
+    /// Withholds a slot already taken out of the pool, or gives it back when
+    /// no more may be withheld; the slots withheld after it, if it was kept.
+    fn keep(&self) -> io::Result<Option<u32>> {
+        let mut withheld = self.withheld();
+        if *withheld + 1 >= self.jobserver.slots() {
+            self.jobserver.give(1)?;
             return Ok(None);
         }
         *withheld += 1;
@@ -303,6 +333,104 @@ impl Pool {
 
     fn withheld(&self) -> MutexGuard<'_, u32> {
         self.withheld.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// The memory governor's place in line for a slot of a pool with none free,
+/// held by a thread of its own that waits as the pool's processes do.
+pub struct Line {
+    pool: Arc<Pool>,
+    waiter: Waiter,
+    state: Mutex<Place>,
+    changed: Condvar,
+}
+
+#[derive(Default)]
+struct Place {
+    wanted: bool,
+    /// The slots withheld after the one it last got, until asked.
+    got: Option<u32>,
+    /// Why it stopped, until asked.
+    failed: Option<io::Error>,
+}
+
+impl Line {
+    /// A place in line on `pool`, not waiting yet.
+    pub fn new(pool: Arc<Pool>) -> io::Result<Arc<Self>> {
+        let waiter = pool.jobserver.waiter()?;
+        let line = Arc::new(Self {
+            pool,
+            waiter,
+            state: Mutex::default(),
+            changed: Condvar::new(),
+        });
+        let worker = Arc::clone(&line);
+        std::thread::spawn(move || worker.work());
+        Ok(line)
+    }
+
+    /// Waits for one slot, to withhold it, if it does not already.
+    pub fn join(&self) {
+        let mut place = self.lock();
+        place.wanted = true;
+        self.pool.owed.store(true, Ordering::SeqCst);
+        self.changed.notify_all();
+    }
+
+    /// Stops waiting. On Unix, where a blocked read cannot be cancelled, the
+    /// thread takes its slot when one comes and gives it straight back.
+    pub fn leave(&self) {
+        let mut place = self.lock();
+        if std::mem::take(&mut place.wanted) {
+            self.pool.owed.store(false, Ordering::SeqCst);
+            self.waiter.cancel();
+        }
+    }
+
+    /// The slots withheld after the one it got, once for each, or why it
+    /// cannot wait.
+    pub fn got(&self) -> io::Result<Option<u32>> {
+        let mut place = self.lock();
+        match place.failed.take() {
+            Some(error) => Err(error),
+            None => Ok(place.got.take()),
+        }
+    }
+
+    fn work(&self) {
+        let mut place = self.lock();
+        loop {
+            while !place.wanted {
+                place = self
+                    .changed
+                    .wait(place)
+                    .unwrap_or_else(PoisonError::into_inner);
+            }
+            // Armed under the lock, so a cancel is never lost.
+            self.waiter.arm();
+            drop(place);
+            let taken = self.waiter.take();
+            place = self.lock();
+            let done = taken.and_then(|taken| match (taken, place.wanted) {
+                (false, _) => Ok(()),
+                (true, false) => self.pool.jobserver.give(1).map(drop),
+                (true, true) => {
+                    place.got = self.pool.keep()?;
+                    place.wanted = false;
+                    self.pool.owed.store(false, Ordering::SeqCst);
+                    Ok(())
+                }
+            });
+            if let Err(error) = done {
+                place.failed = Some(error);
+                place.wanted = false;
+                self.pool.owed.store(false, Ordering::SeqCst);
+            }
+        }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Place> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 

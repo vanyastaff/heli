@@ -30,6 +30,7 @@ use std::time::{Duration, Instant};
 
 use super::live::Live;
 use super::tree::{self, Tree};
+use crate::exhaustion::Scan;
 use crate::protocol::{Channel, RunRequest};
 use crate::run_id::RunId;
 use crate::runlog::Recorder;
@@ -284,7 +285,12 @@ enum Event {
 /// Records the run's output in `record`, and adds it to `live` for its
 /// clients, until the run is over (see the module docs); returns how it
 /// ended.
-pub fn pump(mut child: Child, record: &mut Recorder<'_>, live: &Live) -> io::Result<ExitStatus> {
+pub fn pump(
+    mut child: Child,
+    record: &mut Recorder<'_>,
+    live: &Live,
+    scan: &mut Scan,
+) -> io::Result<ExitStatus> {
     let (events, received) = mpsc::sync_channel(16);
     let mut open = 0;
     for (channel, pipe) in [
@@ -326,6 +332,7 @@ pub fn pump(mut child: Child, record: &mut Recorder<'_>, live: &Live) -> io::Res
         };
         match event {
             Some(Event::Output(channel, bytes)) => {
+                scan.output(channel, &bytes);
                 let recorded = record.output(channel, &bytes);
                 live.append(channel, bytes, recorded);
                 if let Some(limit) = limit {
