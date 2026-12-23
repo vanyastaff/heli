@@ -18,12 +18,12 @@
 //! builds the test seam (`crate::config::Seam`) shortens both periods.
 
 use std::path::Path;
+use std::sync::PoisonError;
 use std::time::Duration;
 
 use super::Daemon;
 use super::registry::Detached;
 use crate::config;
-use crate::priority::Priority;
 use crate::run_id::RunId;
 
 /// How long a run goes without a client before it is weighed background.
@@ -67,7 +67,7 @@ impl Daemon {
                     }
                 }
                 if !run.demoted && run.since >= demote_after && self.registry.demote(run.id) {
-                    self.broker.reweigh(run.id, Priority::Background);
+                    self.weigh(run.id);
                     self.log.write(&format!(
                         "{}: no client for {}: background until one attaches",
                         run.id,
@@ -75,6 +75,17 @@ impl Daemon {
                     ));
                 }
             }
+        }
+    }
+
+    /// Has the broker weigh run `id` as the registry says it is weighed
+    /// now. The watcher demotes and an attaching client restores, each on
+    /// its own thread: whichever weighs last reads what the other left, so
+    /// the broker never keeps a priority `status` no longer shows.
+    pub(super) fn weigh(&self, id: RunId) {
+        let _weighing = self.weighing.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(priority) = self.registry.weighed_as(id) {
+            self.broker.reweigh(id, priority);
         }
     }
 

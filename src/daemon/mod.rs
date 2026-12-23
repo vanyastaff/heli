@@ -179,6 +179,7 @@ pub fn main() -> ! {
             let slots = pool.status().slots;
             Box::new(move |spell| events.record("saturated", saturated_event(spell, slots)))
         }),
+        weighing: Mutex::new(()),
         pool,
         governor,
         events,
@@ -407,6 +408,8 @@ struct Daemon {
     pool: Arc<Pool>,
     /// Lends the host pool's slots to the runs' own pools.
     broker: Arc<Broker>,
+    /// Held while a run's weight is read and applied ([`Daemon::weigh`]).
+    weighing: Mutex<()>,
     governor: Governor,
     events: Arc<Events>,
     runlog: RunLog,
@@ -765,7 +768,7 @@ impl Daemon {
     fn attach(&self, mut stream: Stream, request: &RunRequest, run: Attached) {
         let _pin = self.runlog.pin(run.id);
         if let Some(priority) = run.restored {
-            self.broker.reweigh(run.id, priority);
+            self.weigh(run.id);
             self.log
                 .write(&format!("{}: a client attached: {priority} again", run.id));
         }

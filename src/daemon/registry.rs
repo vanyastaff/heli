@@ -248,6 +248,14 @@ impl State {
 }
 
 impl Entry {
+    fn weighed_as(&self) -> Priority {
+        if self.demoted {
+            Priority::Background
+        } else {
+            self.priority
+        }
+    }
+
     /// Whether it takes a client asking for `command`, which is the same as
     /// runs as `same` says, from the worktree whose lock is `lock`.
     fn takes(&self, command: &Command, same: &Same, lock: &Path) -> bool {
@@ -660,6 +668,12 @@ impl Registry {
         true
     }
 
+    /// The priority run `id` is weighed by now: `background` while it is
+    /// demoted, else its own. `None` for a run not listed.
+    pub fn weighed_as(&self, id: RunId) -> Option<Priority> {
+        self.lock().runs.get(&id).map(Entry::weighed_as)
+    }
+
     /// Marks run `id` cancelled for having no client, as `detached` says,
     /// like [`Registry::cancel`] otherwise; the error says why not, among
     /// others that a client attached meanwhile.
@@ -804,11 +818,7 @@ impl Inner {
                 .collect(),
             class: Some(entry.class),
             profile: entry.profile.clone(),
-            priority: if entry.demoted {
-                Priority::Background
-            } else {
-                entry.priority
-            },
+            priority: entry.weighed_as(),
             rerun_of: entry.rerun_of.clone(),
             phase,
             started_at: clock::unix_seconds(entry.started_at),
