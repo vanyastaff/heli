@@ -114,7 +114,7 @@ pub fn run(mut invocation: Invocation, depth: u32) -> ! {
         crate::changed::apply(&selection, &invocation.program, &mut invocation.args, quiet);
     }
     let source = if invocation.exec {
-        invocation.profile = Some("exec");
+        invocation.profile = Some(crate::protocol::EXEC_PROFILE);
         crate::profiles::Source::BuiltIn
     } else {
         let source = profile(&mut invocation, &config.profiles);

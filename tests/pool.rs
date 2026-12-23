@@ -260,6 +260,144 @@ fn a_nested_exec_does_not_need_a_second_command_slot() {
     );
 }
 
+/// Starts an exec of `echo` that waits for the gate `<name>.gate`, as
+/// started from inside `parent` when one is given.
+fn start_exec(
+    fixture: &Fixture,
+    echo: &std::path::Path,
+    name: &str,
+    env: &[(&str, &str)],
+) -> (Child, std::path::PathBuf) {
+    let gate = fixture.path(&format!("{name}.gate"));
+    let mut command = fixture.heli(["exec", "--"]);
+    command
+        .arg(echo)
+        .env("ECHO_STARTS", fixture.path(&format!("{name}.starts")))
+        .env("ECHO_WAIT_FOR", &gate)
+        .envs(env.iter().copied())
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    (command.spawn().expect("start heli exec"), gate)
+}
+
+/// Opens `gate` and checks the exec ended well.
+fn finish_exec((child, gate): (Child, std::path::PathBuf)) {
+    std::fs::write(gate, "").expect("release the exec");
+    assert_success(&child.wait_with_output().expect("wait"), "cargo heli exec");
+}
+
+/// An exec cancelled while it waits for its command slot never starts, and
+/// does not sit out the rest of the wait; `status` shows it waiting.
+#[test]
+fn an_exec_cancelled_while_waiting_for_its_slot_never_starts() {
+    let fixture = Fixture::new("basic");
+    fixture.configure("[pool]\nslots = 1\n");
+    let echo = fixture.echo_args();
+    let holder = start_exec(&fixture, &echo, "holder", &[]);
+    fixture.wait_for_status("the holder's command slot", |status| {
+        runs(status).len() == 1 && runs(status)[0]["slots"] == 1
+    });
+    let (waiter, gate) = start_exec(&fixture, &echo, "waiter", &[]);
+    let status = fixture.wait_for_status("the waiter to wait for its slot", |status| {
+        runs(status).len() == 2 && runs(status).iter().any(|run| run["phase"] == "waiting")
+    });
+    let id = runs(&status)
+        .iter()
+        .find(|run| run["phase"] == "waiting")
+        .and_then(|run| run["id"].as_str().map(str::to_owned))
+        .expect("the waiting run's id");
+    let cancelled_at = Instant::now();
+    let cancelled = fixture
+        .heli(["cancel", &id])
+        .output()
+        .expect("run heli cancel");
+    assert_success(&cancelled, "cargo heli cancel");
+    let output = waiter.wait_with_output().expect("wait for the waiter");
+    assert!(
+        cancelled_at.elapsed() < Duration::from_secs(3),
+        "the cancelled exec sat out its wait: {:?}",
+        cancelled_at.elapsed()
+    );
+    std::fs::write(gate, "").expect("open the gate");
+    assert!(!output.status.success(), "{output:?}");
+    assert!(
+        !fixture.path("waiter.starts").exists(),
+        "the cancelled command was started"
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!stderr.contains("running without one"), "{stderr}");
+    finish_exec(holder);
+}
+
+/// An exec's ancestor accounts for the progress of one child at a time: a
+/// second concurrent child takes a command slot of its own.
+#[test]
+fn a_nested_exec_fan_out_takes_slots_past_the_first_child() {
+    let fixture = Fixture::new("basic");
+    fixture.configure("[pool]\nslots = 3\n");
+    let echo = fixture.echo_args();
+    let parent = start_exec(&fixture, &echo, "parent", &[]);
+    let status = fixture.wait_for_status("the parent's command slot", |status| {
+        runs(status).len() == 1 && runs(status)[0]["slots"] == 1
+    });
+    let id = runs(&status)[0]["id"].as_str().expect("an id").to_owned();
+    // As the parent's command would start them.
+    let inside = [("HELI_RUN", id.as_str()), ("HELI_DEPTH", "1")];
+    let slots = |status: &serde_json::Value| -> u64 {
+        runs(status)
+            .iter()
+            .map(|run| run["slots"].as_u64().unwrap_or(0))
+            .sum()
+    };
+    let first = start_exec(&fixture, &echo, "first", &inside);
+    wait_for_start(&fixture, "first");
+    assert_eq!(slots(&fixture.status()), 1, "the parent's slot covers it");
+    let second = start_exec(&fixture, &echo, "second", &inside);
+    wait_for_start(&fixture, "second");
+    let status = fixture.status();
+    assert_eq!(slots(&status), 2, "{status}");
+
+    // With the first gone, the next child is covered again.
+    finish_exec(first);
+    let third = start_exec(&fixture, &echo, "third", &inside);
+    wait_for_start(&fixture, "third");
+    let status = fixture.status();
+    assert_eq!(slots(&status), 2, "{status}");
+    finish_exec(second);
+    finish_exec(third);
+    finish_exec(parent);
+}
+
+/// `HELI_COMMAND_SLOT=0` runs an exec without a command slot, and without
+/// waiting for one: for a command that only waits or watches.
+#[test]
+fn an_exec_can_decline_its_command_slot() {
+    let fixture = Fixture::new("basic");
+    fixture.configure("[pool]\nslots = 1\n");
+    let echo = fixture.echo_args();
+    let idle = start_exec(&fixture, &echo, "idle", &[("HELI_COMMAND_SLOT", "0")]);
+    wait_for_start(&fixture, "idle");
+    let status = fixture.status();
+    assert_eq!(runs(&status)[0]["slots"], 0, "{status}");
+    assert_eq!(
+        status["pool"]["free"].as_u64(),
+        Some(0),
+        "its spare token: {status}"
+    );
+    finish_exec(idle);
+}
+
+/// Waits until the exec `name` of [`start_exec`] has started its command.
+fn wait_for_start(fixture: &Fixture, name: &str) {
+    let starts = fixture.path(&format!("{name}.starts"));
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !starts.exists() {
+        assert!(Instant::now() < deadline, "{name} never started");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
 /// A daemon crash does not make a surviving exec's command slot free. An
 /// immediate second exec waits beyond the governor's two-second quiet window,
 /// until the old command has ended; the adopted pool later recovers.

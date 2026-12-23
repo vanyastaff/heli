@@ -530,6 +530,9 @@ fn known_class<'de, D: serde::Deserializer<'de>>(
 pub enum Phase {
     /// Executing, as one phase (no build and test phases of its own).
     Running,
+    /// An explicit exec waiting for its command slot; its command has not
+    /// started.
+    Waiting,
     /// A test run building its tests.
     Building,
     /// A test run waiting for its test slots, then running its tests.
@@ -546,6 +549,7 @@ impl Phase {
     pub fn name(self) -> &'static str {
         match self {
             Self::Running => "running",
+            Self::Waiting => "waiting",
             Self::Building => "building",
             Self::Testing => "testing",
             Self::Done => "done",

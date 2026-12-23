@@ -926,32 +926,8 @@ impl Daemon {
             let recorded = record.output(Channel::Stderr, header.as_bytes());
             live.append(Channel::Stderr, header.into_bytes(), recorded);
         }
-        // An arbitrary command does not speak the jobserver protocol. Hold
-        // one token for it explicitly, as heavy does with a file lock, but
-        // preserve G1: after a bounded wait it runs without one. A nested
-        // exec shares its ancestor's accounted progress and must not wait
-        // for a second token from the same saturated pool.
-        let mut command_slot = false;
-        if request.profile.as_deref() == Some("exec") && !nested(request) {
-            let waiting = Instant::now();
-            let acquired = self.broker.take_command_slot(id, EXEC_SLOT_WAIT);
-            command_slot = acquired;
-            let waited = waiting.elapsed();
-            if waited >= EXEC_WAIT_NOTICE || !acquired {
-                self.events.record(
-                    "command-slot",
-                    serde_json::json!({
-                        "run": id.to_string(),
-                        "acquired": acquired,
-                        "wait_ms": waited.as_millis(),
-                    }),
-                );
-            }
-            if let Some(header) = exec_slot_header(id, acquired, waited) {
-                let recorded = record.output(Channel::Stderr, header.as_bytes());
-                live.append(Channel::Stderr, header.into_bytes(), recorded);
-            }
-        }
+        let command_slot = request.profile.as_deref() == Some(protocol::EXEC_PROFILE)
+            && self.command_slot(id, request, &mut record, live);
         // Where the workspace's own crates are shared, the compiler's
         // wrapper is told which workspace this run builds and the state of
         // its sources (`crate::crates`).
@@ -1021,6 +997,62 @@ impl Daemon {
         }
     }
 
+    /// Takes the command slot of explicit exec `id`, if it needs one, and
+    /// tells whether it got it. An arbitrary command does not speak the
+    /// jobserver protocol, so the daemon holds one token for it, as heavy
+    /// does with a file lock; but it preserves G1: after a bounded wait the
+    /// command runs without one. None is taken for an exec that declined it
+    /// ([`execute::COMMAND_SLOT_VAR`]), nor for one started inside a run
+    /// whose progress covers it, so it never waits for a second token from
+    /// the pool its ancestor saturated.
+    fn command_slot(
+        &self,
+        id: RunId,
+        request: &RunRequest,
+        record: &mut Recorder<'_>,
+        live: &Live,
+    ) -> bool {
+        if request
+            .var(execute::COMMAND_SLOT_VAR)
+            .is_some_and(|value| value == "0")
+        {
+            self.broker.decline_command_slot(id);
+            return false;
+        }
+        let parent = request
+            .var(execute::RUN_VAR)
+            .and_then(|run| run.to_str()?.parse::<RunId>().ok());
+        if nested(request) && parent.is_some_and(|parent| self.broker.cover(id, parent)) {
+            return false;
+        }
+        let waiting = Instant::now();
+        self.registry.set_phase(id, Phase::Waiting);
+        let acquired = self
+            .broker
+            .take_command_slot(id, EXEC_SLOT_WAIT, || self.registry.cancelled(id));
+        self.registry.set_phase(id, Phase::Running);
+        // Cancelled meanwhile: it starts nothing, with or without a slot.
+        if self.registry.cancelled(id) {
+            return acquired;
+        }
+        let waited = waiting.elapsed();
+        if waited >= EXEC_WAIT_NOTICE || !acquired {
+            self.events.record(
+                "command-slot",
+                serde_json::json!({
+                    "run": id.to_string(),
+                    "acquired": acquired,
+                    "wait_ms": waited.as_millis(),
+                }),
+            );
+        }
+        if let Some(header) = exec_slot_header(id, acquired, waited) {
+            let recorded = record.output(Channel::Stderr, header.as_bytes());
+            live.append(Channel::Stderr, header.into_bytes(), recorded);
+        }
+        acquired
+    }
+
     /// Logs the tests of nextest run `id` that its slow-timeout killed, if
     /// any, as a `timeouts` event: under a saturated pool, a test that runs
     /// cargo itself waits for slots and times out.
@@ -1055,6 +1087,10 @@ impl Daemon {
         run: &mut Execution<'_, '_>,
         argv: &[OsString],
     ) -> Result<(i32, Option<i32>), Reply> {
+        // Cancelled while it waited (for a slot, say): nothing starts.
+        if self.registry.cancelled(run.id) {
+            return Ok((NEVER_STARTED, None));
+        }
         let activity = runtime_lease(run.request).map_err(|error| Reply::SpawnFailed {
             not_found: false,
             message: error.to_string(),
@@ -1130,7 +1166,11 @@ impl Daemon {
         let waiting = Instant::now();
         let share = self.broker.share(run.id);
         let wanted = test_slots_wanted(plan.asked(), share);
-        let slots = self.broker.take_test_slots(run.id, wanted, TEST_SLOT_WAIT);
+        let slots = self
+            .broker
+            .take_test_slots(run.id, wanted, TEST_SLOT_WAIT, || {
+                self.registry.cancelled(run.id)
+            });
         let header = test_header(run.id, slots, share, waiting.elapsed());
         let recorded = run.record.output(Channel::Stderr, header.as_bytes());
         run.live

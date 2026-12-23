@@ -19,11 +19,22 @@ else, for example a project's own task runner.
 An explicit `cargo heli exec` also holds one **command slot** for the whole
 process, whether or not the program understands the jobserver protocol. This
 accounts for arbitrary heavy commands such as `pnpm exec tsc` and
-`golangci-lint`, not only their Cargo children. A nested explicit exec asks
-for no second slot: its ancestor already accounts for independent progress.
-If no slot becomes free within 5 s, the command still runs, without one, and
-says so; a visible wait and its outcome are also recorded as a `command-slot`
-event. While a slot is held, the runtime guardian also keeps the host pool
+`golangci-lint`, not only their Cargo children. An exec started inside
+another run asks for no slot while that run's progress covers it: a run covers
+one such child at a time, since it mostly waits for it, so a fan-out of
+parallel execs takes a slot for each child past the first. While it waits for
+its slot, `status` shows the exec in the phase `waiting`, and
+`cargo heli cancel` ends it there: its command never starts. If no slot
+becomes free within 5 s, the command still runs, without one, and says so; a
+visible wait and its outcome are also recorded as a `command-slot` event.
+
+The slot is held for the whole process, however little CPU it uses. For a
+command that only waits or watches (`gh run watch`, a sleep-and-poll script,
+an idle server), set `HELI_COMMAND_SLOT=0`: that exec takes no slot and waits
+for none, and covers no child, so work it starts is accounted as usual. The
+variable is not passed on to what it starts.
+
+While a slot is held, the runtime guardian also keeps the host pool
 open until the actual command exits. A daemon crash therefore cannot make a
 replacement daemon recreate the pool or top up the surviving command's slot
 as free. Direct fallback without a daemon remains unscheduled, as for any run.
@@ -401,7 +412,8 @@ the rule "one writing agent per worktree" stays.
 These are the only waits; nothing else makes a heli run wait for another run.
 
 1. **Command slots:** an explicit exec waits up to 5 s for its one slot,
-   after which it proceeds without one. A nested exec does not wait for one.
+   after which it proceeds without one, or until it is cancelled, and then it
+   does not start. An exec its parent run covers does not wait for one.
 2. **Test slots:** up to 5 s before the test phase, after which it proceeds
    with one thread.
 3. **The worktree lock:** a mutate run waits for heli runs using the same

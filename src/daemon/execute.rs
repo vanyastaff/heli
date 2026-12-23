@@ -57,6 +57,11 @@ pub const RUN_VAR: &str = "HELI_RUN";
 /// daemon. It is internal to the guardian and removed from the actual child.
 pub const COMMAND_POOL_VAR: &str = "HELI_COMMAND_POOL";
 
+/// Set to `0` by a client whose exec only waits or watches: it then runs
+/// without a command slot (docs/runs.md). For that exec alone: what it
+/// starts does not inherit it.
+pub const COMMAND_SLOT_VAR: &str = "HELI_COMMAND_SLOT";
+
 /// Starts run `id`'s process with the command line `argv` (the request's,
 /// or one a phase of the run derives from it), drawing from the jobserver
 /// `makeflags` names, as the first of a process tree of its own
@@ -98,6 +103,7 @@ pub fn spawn(
         .envs(request.env.iter().map(|(name, value)| (&name.0, &value.0)))
         .env(MAKEFLAGS_VAR, makeflags)
         .env(RUN_VAR, id.to_string())
+        .env_remove(COMMAND_SLOT_VAR)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
