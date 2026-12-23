@@ -190,12 +190,15 @@ fn hard_link_count(path: &Path) -> Option<u64> {
 
 #[cfg(windows)]
 fn hard_link_count(path: &Path) -> Option<u64> {
+    use std::os::windows::fs::OpenOptionsExt;
     use std::os::windows::io::AsRawHandle;
 
     use windows_sys::Win32::Storage::FileSystem::{
         BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
     };
-    let file = fs::File::open(path).ok()?;
+    // No access to the data: the count is in the file's attributes, and a
+    // virus scanner looks into a file that is opened to be read.
+    let file = fs::File::options().access_mode(0).open(path).ok()?;
     let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
     let ok = unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) };
     (ok != 0).then_some(u64::from(info.nNumberOfLinks))
