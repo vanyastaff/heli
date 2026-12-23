@@ -1190,7 +1190,7 @@ by heli 0.0.11 or earlier is cleared by deleting `.crate-cache`. A shared archiv
 retiring a home frees none of it; the archives are therefore outside B.
 Eviction prunes a cached `.crate` file once no home has linked it for
 `crate_hours` (24 h): each pass notes the archives a home still links in an
-empty `<name>.linked` beside them.
+empty `<name>.linked` beside them, before it retires any home.
 
 Acceptance must exercise the public CLI with two actual Git worktrees and
 a localhost registry: delay A's real download and observe B's build-script
