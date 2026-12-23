@@ -675,7 +675,8 @@ worktree git cannot stage gets no recycled directory.
 - **Precise.** The donor has a *source-state record*: the raw content's
   BLAKE3 digest, Git blob id, size and mtime of every tracked or untracked
   file. The record names its digest algorithm: one with another, or with
-  none (an earlier heli's), is not used, and heli says so.
+  none (an earlier heli's), is not used, and the note of the recycling
+  (or of why nothing was recycled) says so.
   - **File times and the clock.** A file's mtime can be earlier than the
     moment, by the clock heli reads, at which it was written: the kernel
     dates a write by a coarse clock, up to a tick (some milliseconds)

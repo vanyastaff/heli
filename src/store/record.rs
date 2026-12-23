@@ -179,18 +179,24 @@ pub fn valid(build_dir: &Path) -> Option<Record> {
 /// The record of `build_dir`, if it has one taken after `last`, the last
 /// build there ([`last_build`]): at its [`LastBuild::until`] or later.
 pub fn valid_after(build_dir: &Path, last: LastBuild) -> Option<Record> {
+    let record = read(build_dir)?;
+    (record.hash == HASH
+        && record.taken_at >= last.until
+        && record.files.values().all(|file| file.content.is_some()))
+    .then_some(record)
+}
+
+/// Whether `build_dir` has a record another version of heli wrote, with
+/// digests of another algorithm: it never counts, and recycling says so,
+/// or the rebuild that follows has no reason given.
+pub fn foreign(build_dir: &Path) -> bool {
+    read(build_dir).is_some_and(|record| record.hash != HASH)
+}
+
+/// The record of `build_dir`, whether or not it counts.
+fn read(build_dir: &Path) -> Option<Record> {
     let text = std::fs::read(path(build_dir)).ok()?;
-    let record: Record = serde_json::from_slice(&text).ok()?;
-    if record.hash != HASH {
-        // Said, or the rebuild of every local crate has no reason given.
-        eprintln!(
-            "cargo-heli: {} is from another version of heli, with other digests: not used",
-            path(build_dir).display()
-        );
-        return None;
-    }
-    (record.taken_at >= last.until && record.files.values().all(|file| file.content.is_some()))
-        .then_some(record)
+    serde_json::from_slice(&text).ok()
 }
 
 /// A second, in nanoseconds.
