@@ -148,6 +148,10 @@ pub struct Status {
     /// absent when 0 or from an older daemon.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub external_slots: Option<u32>,
+    /// Whether crates are shared, and how often one was linked lately. The
+    /// client fills it in, from its configuration and the stores' logs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sharing: Option<crate::sharing::Recent>,
 }
 
 /// A daemon that handed over and serves its runs to their end
@@ -581,6 +585,7 @@ impl Status {
             retiring: Vec::new(),
             top_up_blocked: None,
             external_slots: None,
+            sharing: None,
         }
     }
 
@@ -669,6 +674,9 @@ impl Status {
                 gigabytes(memory.low_watermark),
                 gigabytes(memory.high_watermark)
             ));
+        }
+        if let Some(sharing) = &self.sharing {
+            text.push_str(&sharing.text());
         }
         if self.runs.is_empty() {
             text.push_str("runs    none\n");

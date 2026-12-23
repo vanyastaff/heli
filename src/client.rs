@@ -57,7 +57,7 @@ use crate::protocol::{
 use crate::run_id::RunId;
 use crate::runlog::{self, select::Select};
 use crate::status::{self, Exit, Status};
-use crate::{class, clock, direct, environment, launch, nesting};
+use crate::{class, clock, direct, environment, launch, nesting, sharing};
 
 /// How long a daemon may take to answer the handshake, and to take the
 /// connection when its endpoint is busy.
@@ -572,10 +572,11 @@ fn dependency_environment(
 
 /// Prints the daemon's status, as JSON or as text.
 pub fn status(json: bool) -> ! {
-    let status = query_status().unwrap_or_else(|reason| {
+    let mut status = query_status().unwrap_or_else(|reason| {
         eprintln!("cargo-heli: warning: {reason}");
         Status::without_daemon()
     });
+    status.sharing = recent_sharing(&status);
     if json {
         let text = serde_json::to_string(&status).expect("BUG: the status serializes");
         println!("{text}");
@@ -583,6 +584,22 @@ pub fn status(json: bool) -> ! {
         print!("{}", status.to_text(clock::now()));
     }
     std::process::exit(0)
+}
+
+/// What the stores `status` lists, and the one of the working directory,
+/// say of shared crates; `None` when the configuration cannot be read.
+fn recent_sharing(status: &Status) -> Option<sharing::Recent> {
+    let config = Config::load_client(&Locations::config_path().ok()?)
+        .ok()?
+        .store;
+    let cwd = std::env::current_dir().unwrap_or_default();
+    let listed = status.disk.iter().flat_map(|disk| &disk.stores);
+    let stores = sharing::stores(
+        &config,
+        &cwd,
+        listed.map(|store| PathBuf::from(&store.path)),
+    );
+    Some(sharing::Recent::gather(&config, &stores, clock::now()))
 }
 
 /// `cargo heli ensure`: makes sure a daemon runs, starting one unless one

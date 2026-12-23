@@ -1231,3 +1231,65 @@ fn a_workspace_crate_a_proc_macro_compiled_a_path_into_is_not_shared() {
     // What compiles no path of its worktree in is still shared.
     assert_eq!(entries_of(&store, "here"), 1);
 }
+
+/// What sharing did for a run is said before its footer, kept in the run's
+/// record, and summed up by `status`: a first build compiles each
+/// dependency, a second worktree links them, and the consumer's own crate
+/// is not shared.
+#[test]
+fn a_run_and_status_say_what_was_shared() {
+    let fixture = Fixture::new("basic");
+    let store = fixture.path("store");
+    fixture.configure(&format!(
+        "[store]\npaths = ['{}']\nshared_crates = true\n",
+        store.display()
+    ));
+    let vendor = vendor(&fixture);
+    let first = project(&fixture, "first", &vendor);
+    let second = project(&fixture, "second", &vendor);
+    let build = |dir: &Path| -> String {
+        let output = fixture
+            .heli(["--cache", "off", "build"])
+            .current_dir(dir)
+            .env_remove("CARGO_TARGET_DIR")
+            .output()
+            .expect("run heli");
+        assert_success(&output, "cargo heli build");
+        String::from_utf8_lossy(&output.stderr).into_owned()
+    };
+
+    let compiled = build(&first);
+    assert!(
+        compiled.contains(
+            "shared crates: 0 linked, 3 compiled, 1 not shareable (local crate 1)\ncargo-heli: r"
+        ),
+        "{compiled}"
+    );
+    let linked = build(&second);
+    assert!(
+        linked.contains("shared crates: 3 linked, 0 compiled, 1 not shareable (local crate 1)"),
+        "{linked}"
+    );
+
+    let run = linked
+        .rsplit("cargo heli log ")
+        .next()
+        .and_then(|rest| rest.split(')').next())
+        .expect("the footer names the run");
+    let log = fixture.heli(["log", run]).output().expect("run heli log");
+    assert_success(&log, "cargo heli log");
+    let log = String::from_utf8_lossy(&log.stderr);
+    assert!(log.contains("shared crates: 3 linked"), "{log}");
+
+    let status = fixture.status();
+    assert_eq!(status["sharing"]["enabled"], true, "{status}");
+    assert_eq!(status["sharing"]["hits"], 3, "{status}");
+    assert_eq!(status["sharing"]["misses"], 3, "{status}");
+    let text = fixture.heli(["status"]).output().expect("run heli status");
+    assert_success(&text, "cargo heli status");
+    let text = String::from_utf8_lossy(&text.stdout);
+    assert!(
+        text.contains("sharing on, 50 % of 6 shared crates linked over the last hour"),
+        "{text}"
+    );
+}

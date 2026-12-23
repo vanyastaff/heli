@@ -967,13 +967,21 @@ impl Daemon {
         let members = key
             .as_ref()
             .and_then(|key| crate::crates::Members::of(request, &key.snapshot));
+        // Where this run's wrapper processes record what they shared.
+        let tally = request
+            .var(crate::crates::VAR)
+            .is_some_and(|value| value == "1")
+            .then(|| self.runlog.tally(id));
         let mut run = Execution {
             request,
             epoch,
             id,
             makeflags: &makeflags,
             command_slot,
-            members: members.as_ref(),
+            sharing: execute::Sharing {
+                members: members.as_ref(),
+                tally: tally.as_deref(),
+            },
             live,
             record: &mut record,
         };
@@ -982,6 +990,14 @@ impl Daemon {
             None => self.phase(&mut run, &request.argv()),
             Some(plan) => self.test(&mut run, plan),
         };
+        if let Some(summary) = tally
+            .as_deref()
+            .and_then(|tally| crate::sharing::Tally::take(tally).summary())
+        {
+            let line = format!("cargo-heli: {id}: {summary}\n");
+            let recorded = record.output(Channel::Stderr, line.as_bytes());
+            live.append(Channel::Stderr, line.into_bytes(), recorded);
+        }
         let mut saturated = false;
         if let Some(detached) = self.registry.detached_cancel(id) {
             let line = detached::record_line(id, detached);
@@ -1140,7 +1156,7 @@ impl Daemon {
             run.makeflags,
             &roots,
             command_pool,
-            run.members,
+            run.sharing,
         )
         .map_err(|error| Reply::SpawnFailed {
             not_found: error.kind() == std::io::ErrorKind::NotFound,
@@ -1186,7 +1202,7 @@ impl Daemon {
                 id: run.id,
                 makeflags: run.makeflags,
                 command_slot: run.command_slot,
-                members: run.members,
+                sharing: run.sharing,
                 live: run.live,
                 record: &mut *run.record,
             };
@@ -1215,7 +1231,7 @@ impl Daemon {
             id: run.id,
             makeflags: run.makeflags,
             command_slot: run.command_slot,
-            members: run.members,
+            sharing: run.sharing,
             live: run.live,
             record: &mut *run.record,
         };
@@ -1268,6 +1284,7 @@ impl Daemon {
             retiring,
             top_up_blocked: self.governor.blocked(),
             external_slots: external.filter(|&slots| slots > 0),
+            sharing: None,
         }
     }
 
@@ -1533,9 +1550,8 @@ struct Execution<'a, 'r> {
     makeflags: &'a OsStr,
     /// Whether its guardian must keep the host pool alive across daemon loss.
     command_slot: bool,
-    /// Its workspace and the state of its sources, where the workspace's
-    /// own crates are shared.
-    members: Option<&'a crate::crates::Members>,
+    /// What its processes are told of shared crates.
+    sharing: execute::Sharing<'a>,
     /// Its clients follow it here.
     live: &'a Live,
     record: &'a mut Recorder<'r>,

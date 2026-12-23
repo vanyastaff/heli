@@ -51,6 +51,8 @@ use std::process::{Command, ExitStatus, Stdio};
 
 use serde::{Deserialize, Serialize};
 
+use crate::sharing::{self, Decision};
+
 /// Set, to `1`, in the environment of a run whose `RUSTC_WRAPPER` is heli:
 /// the process cargo starts as the wrapper is this module's.
 pub const VAR: &str = "HELI_SHARED_CRATES";
@@ -84,7 +86,7 @@ pub const STAMPED_VAR: &str = "HELI_SHARED_STAMPED";
 
 /// The file, in [`DIR`], with a line for what the wrapper did with each
 /// compilation it shares: `<unix seconds> <what> <crate> [why]`.
-const LOG: &str = "log";
+pub(crate) const LOG: &str = "log";
 
 /// The size at which [`LOG`] is set aside as `log.1`, and begun again.
 const LOG_LIMIT: u64 = 4 << 20;
@@ -551,13 +553,40 @@ pub fn main(args: Vec<OsString>) -> ! {
     let shared = std::env::var_os(VAR).is_some_and(|value| value == "1");
     let code = if shared {
         match Compilation::of(&rest) {
-            Some(compilation) => compilation.run(&rustc, &rest),
-            None => plain(&rustc, &rest),
+            Ok(compilation) => compilation.run(&rustc, &rest),
+            Err(why) => {
+                refused(&rest, why);
+                plain(&rustc, &rest)
+            }
         }
     } else {
         plain(&rustc, &rest)
     };
     std::process::exit(code)
+}
+
+/// Records that the compilation `args` ask for is not shared: in the run's
+/// tally, and in the log of the store it builds into, if any. A call that
+/// compiles no crate (`rustc -vV`, cargo's `--print` probe) is not one.
+fn refused(args: &[OsString], why: &str) {
+    let value = |flag: &str| {
+        args.iter()
+            .position(|arg| arg == flag)
+            .and_then(|at| args.get(at + 1))
+    };
+    let probe = args.iter().any(|arg| {
+        let arg = arg.to_string_lossy();
+        arg == "--print" || arg.starts_with("--print=")
+    });
+    let Some(name) = value("--crate-name").filter(|_| !probe) else {
+        return;
+    };
+    sharing::record(Decision::Refused(why));
+    if let Some(build) = value("--out-dir").and_then(|dir| build_dir(Path::new(dir)))
+        && let Some(store) = build.parent().and_then(Path::parent)
+    {
+        note(&store.join(DIR), "pass", &name.to_string_lossy(), why);
+    }
 }
 
 /// Whether `args` invoke the system linker for a heavy artifact (an
@@ -860,17 +889,27 @@ struct Compilation {
 }
 
 impl Compilation {
-    /// The compilation `args` ask for, when it is one heli shares.
-    fn of(args: &[OsString]) -> Option<Self> {
-        let sources = PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR")?);
+    /// The compilation `args` ask for, when it is one heli shares; else
+    /// why it is not.
+    fn of(args: &[OsString]) -> Result<Self, &'static str> {
+        let sources =
+            PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").ok_or("no package directory")?);
         Self::of_package(args, sources, Members::here())
     }
 
     /// The compilation `args` ask for of the package in `sources`, when it
-    /// is one heli shares; `members` is what the run says of its
-    /// workspace's own crates, if it shares them.
-    fn of_package(args: &[OsString], sources: PathBuf, members: Option<Members>) -> Option<Self> {
-        let text: Vec<&str> = args.iter().map(|arg| arg.to_str()).collect::<Option<_>>()?;
+    /// is one heli shares, else why it is not; `members` is what the run
+    /// says of its workspace's own crates, if it shares them.
+    fn of_package(
+        args: &[OsString],
+        sources: PathBuf,
+        members: Option<Members>,
+    ) -> Result<Self, &'static str> {
+        let text: Vec<&str> = args
+            .iter()
+            .map(|arg| arg.to_str())
+            .collect::<Option<_>>()
+            .ok_or("an argument is not UTF-8")?;
         let value = |flag: &str| {
             text.iter()
                 .position(|arg| *arg == flag)
@@ -890,13 +929,13 @@ impl Compilation {
         // and compiles only local ones incrementally.
         let local = if value("--cap-lints") == Some("allow") {
             if codegen("incremental").is_some() {
-                return None;
+                return Err("incremental");
             }
             None
         } else {
-            Some(members?)
+            Some(members.ok_or("local crate")?)
         };
-        let crate_name = value("--crate-name")?.to_owned();
+        let crate_name = value("--crate-name").ok_or("no crate name")?.to_owned();
         // cargo 1.100 names a build script's files for the crate alone: its
         // unit has a directory of its own.
         let extra = codegen("extra-filename").unwrap_or_default();
@@ -912,24 +951,29 @@ impl Compilation {
             };
             emits("metadata") && !emits("link")
         });
-        let out_dir = PathBuf::from(value("--out-dir")?);
+        let out_dir = PathBuf::from(value("--out-dir").ok_or("no --out-dir")?);
         let source = text
             .iter()
             .find(|arg| arg.ends_with(".rs") && !arg.starts_with('-'))
-            .map(Path::new)?;
+            .map(Path::new)
+            .ok_or("no crate root")?;
         // The crate's root is in its package, and the package outside the
         // build directory.
-        let build = build_dir(&out_dir)?;
+        let build = build_dir(&out_dir).ok_or("not built in a store")?;
         if !sources.is_absolute() || sources.starts_with(&build) {
-            return None;
+            return Err("its package is in the build directory");
         }
         if source.is_absolute() && !source.starts_with(&sources) {
-            return None;
+            return Err("its root is outside its package");
         }
-        let crates = build.parent()?.parent()?.join(DIR);
+        let crates = build
+            .parent()
+            .and_then(Path::parent)
+            .ok_or("not built in a store")?
+            .join(DIR);
         let script =
             crate_name.starts_with("build_script_") && value("--crate-type") == Some("bin");
-        Some(Self {
+        Ok(Self {
             crate_name,
             extra,
             check,
@@ -946,6 +990,7 @@ impl Compilation {
     fn run(&self, rustc: &Path, args: &[OsString]) -> i32 {
         let Some(key) = self.key(rustc, args) else {
             self.note("unshared", "its key cannot be told");
+            sharing::record(Decision::Refused("its key cannot be told"));
             return plain(rustc, args);
         };
         let index = self.crates.join(VARIANTS).join(&key);
@@ -959,6 +1004,7 @@ impl Compilation {
             Err(why) => why,
         };
         self.note("miss", &missed);
+        sharing::record(Decision::Compiled);
         self.miss(rustc, args, &key)
     }
 
@@ -970,6 +1016,7 @@ impl Compilation {
             match self.hit(entry, args) {
                 Ok(code) => {
                     self.note("hit", "");
+                    sharing::record(Decision::Linked);
                     return Ok(code);
                 }
                 Err(reason) => why = why.or(Some(reason)),
@@ -2284,7 +2331,7 @@ mod tests {
         // also when compiled incrementally, and so is its build script.
         let mut member = shared.clone();
         member.truncate(member.len() - 2);
-        assert!(of(&member).is_none());
+        assert!(of(&member).is_err());
         member.extend(args(&["-C", "incremental=/x"]));
         let members = Members {
             root: OsString::from("/work/tree"),
@@ -2312,14 +2359,14 @@ mod tests {
         // Incremental.
         let mut incremental = shared.clone();
         incremental.extend(args(&["-C", "incremental=/x"]));
-        assert!(of(&incremental).is_none());
+        assert!(of(&incremental).is_err());
         // A build directory outside a store.
         let mut outside = shared.clone();
         let at = outside.iter().position(|arg| arg == "--out-dir").unwrap();
         outside[at + 1] = OsString::from("/work/target/debug/deps");
-        assert!(of(&outside).is_none());
+        assert!(of(&outside).is_err());
         // A crate root outside its package.
-        assert!(Compilation::of_package(&shared, build.join("elsewhere"), None).is_none());
+        assert!(Compilation::of_package(&shared, build.join("elsewhere"), None).is_err());
     }
 
     /// The store's build directory `D:\heli-cache\c2\bc1f29c69ee791`, or its

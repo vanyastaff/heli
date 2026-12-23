@@ -96,7 +96,8 @@ const ISOLATED_VARS: [&str; 12] = [
 /// heli's variables a test command must not inherit from whoever runs the
 /// tests: they could point it at the user's real daemon, pool or
 /// configuration, or change what it prints.
-const HELI_VARS: [&str; 13] = [
+const HELI_VARS: [&str; 14] = [
+    "HELI_SHARED_TALLY",
     "HELI_SCRATCH_DIR",
     "HELI_TEST_OWNER",
     "HELI_TEST_USER_ENV",
