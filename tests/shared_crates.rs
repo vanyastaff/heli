@@ -1058,6 +1058,34 @@ fn builds_that_differ_in_a_variable_keep_their_own_entries() {
     }
 }
 
+/// The daemon removes what a killed compilation left without `gc`, and
+/// with no budget or floor to be over.
+#[test]
+fn the_daemon_removes_what_a_killed_compilation_left() {
+    let fixture = Fixture::new("basic");
+    let store = fixture.path("store");
+    fixture.configure(&format!("[store]\npaths = ['{}']\n", store.display()));
+    let dead = store.join(".crates").join(".staging").join("1-dead");
+    write(&dead.join("files").join("lib.rlib"), "partial");
+    write(&dead.with_extension("lock"), "");
+
+    let output = fixture
+        .heli(["--cache", "off", "build", "--quiet", "-p", "echo-args"])
+        .output()
+        .expect("run heli");
+    assert_success(&output, "cargo heli build");
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    while dead.exists() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the leftover stays:\n{}",
+            fixture.daemon_log()
+        );
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+}
+
 /// What a killed compilation left in the store's staging directory is
 /// removed by `gc`; what a live one holds stays.
 #[test]
