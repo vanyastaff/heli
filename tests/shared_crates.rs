@@ -768,3 +768,58 @@ fn without_the_setting_nothing_is_shared() {
 fn spelled(path: &Path) -> PathBuf {
     std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
 }
+
+/// A crate that compiles in a variable the key does not hold
+/// (`option_env!`) has an entry for each value: none replaces another, and
+/// a value seen before is linked, not compiled again.
+#[test]
+fn builds_that_differ_in_a_variable_keep_their_own_entries() {
+    let fixture = Fixture::new("basic");
+    let store = fixture.path("store");
+    fixture.configure(&format!(
+        "[store]\npaths = ['{}']\nshared_crates = true\n",
+        store.display()
+    ));
+    let vendor = vendor(&fixture);
+    vendored(
+        &vendor.join("heli-env-dep"),
+        &[
+            (
+                "Cargo.toml",
+                "[package]\nname='heli-env-dep'\nversion='1.0.0'\nedition='2021'\n",
+            ),
+            (
+                "src/lib.rs",
+                "pub fn value() -> u32 { if option_env!(\"HELI_TEST_X\").is_some() { 12 } else { 0 } }\n",
+            ),
+        ],
+    );
+    let build = |name: &str, x: &str| {
+        let project = project_on(&fixture, name, &vendor, "heli-env-dep");
+        let output = fixture
+            .heli(["--cache", "off", "build", "--quiet"])
+            .current_dir(&project)
+            .env_remove("CARGO_TARGET_DIR")
+            .env("HELI_TEST_X", x)
+            .output()
+            .expect("run heli");
+        assert_success(&output, "cargo heli build");
+    };
+    build("first", "1");
+    let first = entries(&store);
+    build("second", "2");
+    build("third", "1");
+
+    assert_eq!(entries_of(&store, "heli_env_dep"), 2);
+    for (entry, record) in &first {
+        assert_eq!(
+            entries(&store)
+                .iter()
+                .find(|(path, _)| path == entry)
+                .map(|(_, record)| record),
+            Some(record),
+            "a published entry changed: {}",
+            entry.display()
+        );
+    }
+}

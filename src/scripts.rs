@@ -340,15 +340,9 @@ impl Run {
         String::from_utf8_lossy(&self.placed(text.as_bytes())).into_owned()
     }
 
-    /// The kept runs of `key`, newest last: each is an entry of the shared
-    /// crates, `<crates>/<2 hex>/<hex>`.
+    /// The kept runs of `key`, newest last (`crates::variants`).
     fn kept(&self, key: &str) -> Vec<PathBuf> {
-        fs::read_to_string(self.index(key))
-            .unwrap_or_default()
-            .lines()
-            .filter(|line| line.len() > 2 && line.bytes().all(|byte| byte.is_ascii_hexdigit()))
-            .map(|line| self.crates.join(&line[..2]).join(&line[2..]))
-            .collect()
+        crates::variants(&self.crates, &self.index(key))
     }
 
     /// The file that lists the kept runs of `key`.
@@ -548,36 +542,14 @@ impl Run {
         File::create(staging.join("used"))?;
         // The variables and files the run named tell it from the others
         // of its key.
-        let mut hasher = Sha256::new();
-        hasher.update(key.as_bytes());
-        hasher.update(&record);
-        let name = crates::hex(&hasher.finalize());
-        let entry = self.crates.join(&name[..2]).join(&name[2..]);
-        if let Some(parent) = entry.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        if fs::rename(staging, &entry).is_err() {
-            // The same run is kept already.
-            fs::remove_dir_all(staging)?;
-        }
-        let index = self.index(key);
-        if let Some(parent) = index.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        // Listed with the runs still there: eviction takes entries, and
-        // knows nothing of this list.
-        let mut listed: Vec<String> = self
-            .kept(key)
-            .iter()
-            .filter(|entry| entry.join("meta.json").is_file())
-            .filter_map(|entry| {
-                let outer = entry.parent()?.file_name()?.to_str()?;
-                Some(format!("{outer}{}", entry.file_name()?.to_str()?))
-            })
-            .filter(|listed| *listed != name)
-            .collect();
-        listed.push(name);
-        fs::write(&index, listed.join("\n") + "\n")
+        crates::publish_variant(
+            &self.crates,
+            &self.index(key),
+            key,
+            &record,
+            staging,
+            |entry| entry.join("meta.json").is_file(),
+        )
     }
 
     /// The variables `stdout` names (`rerun-if-env-changed`), each with

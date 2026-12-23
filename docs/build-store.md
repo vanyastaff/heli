@@ -787,7 +787,7 @@ when all of these hold, and otherwise runs rustc unchanged:
   package's name is two hex digits (`cc`); the build directory is the
   outer one.
 
-Its key is a SHA-256 of what decides the output: `rustc -vV`, the
+Its key is a BLAKE3 digest of what decides the output: `rustc -vV`, the
 arguments with the build directory replaced by a placeholder, the digest
 of every `--extern` file, cargo's `CARGO_PKG_*`, `CARGO_MANIFEST_*` and
 `CARGO_CRATE_NAME` variables, the variables the package's build script set
@@ -795,12 +795,20 @@ for the compiler, and the digests of the files in its `OUT_DIR`. The
 metadata hash cargo puts in each file name is the same in every worktree
 for the same crate, version, features and profile, so the names match.
 
-The store keeps an entry per key in `<store>/.crates/<2 hex>/<key>`: the
-output files, `meta.json` (the files, the dep-info, rustc's JSON messages,
+The store keeps its entries in `<store>/.crates/<2 hex>/<hex>`, each named
+for its key and its record, and never changed once published: what a
+compilation reads beyond its key (a variable it takes with `option_env!`, a
+file outside its package) may differ between build directories, and each
+such compilation keeps an entry of its own, listed in
+`.crates/.variants/<key>`. A hit takes the newest of them that holds. A
+reader therefore links what it checked, whatever is published meanwhile;
+only an entry whose files are not whole is moved aside and replaced. An
+entry has the output files, `meta.json` (the files, the dep-info, rustc's JSON messages,
 and the environment variables and files the compilation read, from the
 dep-info's `env-dep` lines) and `used`, touched on each use.
 
-- **Hit**: the wrapper checks the recorded variables and files, hardlinks
+- **Hit**: for each of the key's entries, newest first, the wrapper checks
+  the recorded variables and files, hardlinks
   the files into `--out-dir`, writes the dep-info with the build directory
   filled in, and replays rustc's messages, so cargo sees what it would
   have seen. Linked files keep the entry's mtime; when a dependency in this

@@ -17,13 +17,14 @@
 //!   it is compiled against (`--extern`), the package's own `CARGO_*`
 //!   variables and `OUT_DIR`, what its build script generated in `OUT_DIR`,
 //!   and the variables the build script set for the compiler;
-//! - **an entry** in `<store>/.crates/<key>/`, on the build directory's
-//!   volume, holds the files rustc wrote (`.rlib`, `.rmeta`, a proc-macro's
+//! - **an entry** in `<store>/.crates/`, on the build directory's volume,
+//!   never changed once published: a key has one for each set of values and
+//!   files its compilations read, listed in `.crates/.variants/<key>`. It holds the files rustc wrote (`.rlib`, `.rmeta`, a proc-macro's
 //!   library, a build script's program), its dep-info and its messages,
 //!   with the build directory replaced by the placeholder, and what else the
 //!   compilation read: the variables in its dep-info (`# env-dep:`) and the
 //!   files outside the package's own directory, each with its digest;
-//! - **a hit** (an entry whose variables and files are as recorded) links
+//! - **a hit** (an entry of the key whose variables and files are as recorded) links
 //!   the files into `--out-dir` with hard links, writes the dep-info and
 //!   replays the messages with this build directory in them, and compiles
 //!   nothing: one physical copy on the volume for every build directory.
@@ -74,6 +75,13 @@ pub const ROOT_VAR: &str = "HELI_SHARED_ROOT";
 /// The state of the sources such a run builds: the same in two worktrees
 /// whose files are the same (`daemon::key::Snapshot`). The daemon sets it.
 pub const TREE_VAR: &str = "HELI_SHARED_TREE";
+
+/// The directory, in [`DIR`], where an entry is made before it is
+/// published.
+const STAGING: &str = ".staging";
+
+/// What the name of a broken entry moved into [`STAGING`] starts with.
+const DISCARDED: &str = "stale-";
 
 /// The placeholder for the workspace's directory in what an entry of one
 /// of its own crates records.
@@ -149,8 +157,13 @@ const BUILD: &str = "\u{1}heli-build\u{1}";
 
 /// The version of an entry's layout and key. 2: an entry of a crate whose
 /// name starts with `lib` has its dep-info (version 1 lost it, and cargo
-/// never found such a crate fresh).
-const SCHEMA: u32 = 2;
+/// never found such a crate fresh). 3: an entry is named for its record and
+/// never replaced, several a key.
+const SCHEMA: u32 = 3;
+
+/// The directory, in [`DIR`], of the lists of the entries of each key of a
+/// shared crate.
+const VARIANTS: &str = ".variants";
 
 /// Whether this process is heli as cargo's `RUSTC_WRAPPER`: [`VAR`] set and
 /// a compiler to run (`rustc`, or `clippy-driver` as cargo's workspace
@@ -601,8 +614,8 @@ impl Compilation {
         let Some(key) = self.key(rustc, args) else {
             return plain(rustc, args);
         };
-        let entry = self.crates.join(&key[..2]).join(&key[2..]);
-        if let Some(code) = self.hit(&entry, args) {
+        let index = self.crates.join(VARIANTS).join(&key);
+        if let Some(code) = self.any_hit(&index, args) {
             return code;
         }
         // One compilation of a key at a time: a second waits, then hits.
@@ -616,11 +629,20 @@ impl Compilation {
             })
             .and_then(|file| file.lock().map(|()| file));
         if lock.is_ok()
-            && let Some(code) = self.hit(&entry, args)
+            && let Some(code) = self.any_hit(&index, args)
         {
             return code;
         }
-        self.miss(rustc, args, &entry)
+        self.miss(rustc, args, &key)
+    }
+
+    /// Links what one of the entries `index` lists holds, the newest that
+    /// holds this compilation still.
+    fn any_hit(&self, index: &Path, args: &[OsString]) -> Option<i32> {
+        variants(&self.crates, index)
+            .iter()
+            .rev()
+            .find_map(|entry| self.hit(entry, args))
     }
 
     /// The key of the compilation `args` with `rustc`, when it can be told.
@@ -808,8 +830,8 @@ impl Compilation {
 
     /// Compiles into a staging directory, links its files into the output
     /// directory, and publishes it as `entry`; the compiler's exit code.
-    fn miss(&self, rustc: &Path, args: &[OsString], entry: &Path) -> i32 {
-        let staging = self.crates.join(".staging").join(format!(
+    fn miss(&self, rustc: &Path, args: &[OsString], key: &str) -> i32 {
+        let staging = self.crates.join(STAGING).join(format!(
             "{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
@@ -885,7 +907,7 @@ impl Compilation {
             let _ = fs::remove_dir_all(&staging);
             return code(status);
         }
-        let code = match self.publish(&staging, &files, &linked, messages, entry) {
+        let code = match self.publish(&staging, &files, &linked, messages, key) {
             Ok(()) => 0,
             Err(error) => {
                 eprintln!(
@@ -910,15 +932,15 @@ impl Compilation {
     }
 
     /// Links the staged files that are not yet into the output directory,
-    /// writes the dep-info there, records the entry and renames the staging
-    /// directory into place.
+    /// writes the dep-info there, records the entry and publishes the
+    /// staging directory as one of `key`'s.
     fn publish(
         &self,
         staging: &Path,
         files: &Path,
         linked: &[OsString],
         messages: Vec<String>,
-        entry: &Path,
+        key: &str,
     ) -> std::io::Result<()> {
         let mut names = Vec::new();
         let mut sizes = Vec::new();
@@ -975,29 +997,17 @@ impl Compilation {
             env,
             read,
         };
-        fs::write(
-            staging.join("meta.json"),
-            serde_json::to_vec(&meta).map_err(std::io::Error::other)?,
-        )?;
+        let record = serde_json::to_vec(&meta).map_err(std::io::Error::other)?;
+        fs::write(staging.join("meta.json"), &record)?;
         File::create(staging.join("used"))?;
-        if let Some(parent) = entry.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        if fs::rename(staging, entry).is_err() {
-            // An existing entry here was rejected by `hit()` (stale inputs
-            // or corrupt files) while we hold the per-key lock: move it
-            // aside and replace it.
-            let aside = entry.with_extension(format!("stale-{}", unique_suffix()));
-            if fs::rename(entry, &aside).is_ok() {
-                let _ = fs::remove_dir_all(&aside);
-                if fs::rename(staging, entry).is_err() {
-                    fs::remove_dir_all(staging)?;
-                }
-            } else {
-                fs::remove_dir_all(staging)?;
-            }
-        }
-        Ok(())
+        publish_variant(
+            &self.crates,
+            &self.crates.join(VARIANTS).join(key),
+            key,
+            &record,
+            staging,
+            |entry| intact(&entry.join("files"), &meta),
+        )
     }
 
     /// The variables and files a compilation read, from its dep-info: each
@@ -1105,6 +1115,84 @@ struct Meta {
     /// The files it read outside the registry's sources, placeheld, each
     /// with its digest.
     read: Vec<(String, String)>,
+}
+
+/// The entries `index` lists, newest last: each is an entry of the shared
+/// crates, `<crates>/<2 hex>/<hex>`.
+pub(crate) fn variants(crates: &Path, index: &Path) -> Vec<PathBuf> {
+    fs::read_to_string(index)
+        .unwrap_or_default()
+        .lines()
+        .filter(|line| line.len() > 2 && line.bytes().all(|byte| byte.is_ascii_hexdigit()))
+        .map(|line| crates.join(&line[..2]).join(&line[2..]))
+        .collect()
+}
+
+/// Publishes `staging` as the entry of `key` that records `record`, and
+/// lists it in `index`.
+///
+/// A published entry never changes: a reader that has checked one links
+/// what it checked, whatever is published meanwhile. So compilations of one
+/// key that read different things, which have different records, are
+/// entries side by side. Where the entry of this record is there already,
+/// it stays, unless `sound` says its files are not whole: that one is moved
+/// aside and this one takes its place.
+pub(crate) fn publish_variant(
+    crates: &Path,
+    index: &Path,
+    key: &str,
+    record: &[u8],
+    staging: &Path,
+    sound: impl Fn(&Path) -> bool,
+) -> std::io::Result<()> {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(key.as_bytes());
+    hasher.update(record);
+    let name = hasher.finalize().to_hex().to_string();
+    let entry = crates.join(&name[..2]).join(&name[2..]);
+    if let Some(parent) = entry.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    if fs::rename(staging, &entry).is_err() {
+        if sound(&entry) {
+            fs::remove_dir_all(staging)?;
+        } else {
+            discard(crates, &entry)?;
+            fs::rename(staging, &entry)?;
+        }
+    }
+    // Listed with the entries still there: eviction takes them, and knows
+    // nothing of this list.
+    let mut listed: Vec<String> = variants(crates, index)
+        .iter()
+        .filter(|entry| entry.join("meta.json").is_file())
+        .filter_map(|entry| {
+            let outer = entry.parent()?.file_name()?.to_str()?;
+            Some(format!("{outer}{}", entry.file_name()?.to_str()?))
+        })
+        .filter(|listed| *listed != name)
+        .collect();
+    listed.push(name);
+    if let Some(parent) = index.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    write_atomic(index, (listed.join("\n") + "\n").as_bytes())
+}
+
+/// Moves the broken entry `entry` into the staging directory and deletes it
+/// there; what cannot be deleted now [`sweep`] takes.
+fn discard(crates: &Path, entry: &Path) -> std::io::Result<()> {
+    let staging = crates.join(STAGING);
+    fs::create_dir_all(&staging)?;
+    let aside = staging.join(format!("{DISCARDED}{}", unique_suffix()));
+    fs::rename(entry, &aside)?;
+    if let Err(error) = fs::remove_dir_all(&aside) {
+        eprintln!(
+            "cargo-heli: cannot delete {} yet, `gc` will: {error}",
+            aside.display()
+        );
+    }
+    Ok(())
 }
 
 /// Whether every file `meta` names exists in `files` with its recorded
