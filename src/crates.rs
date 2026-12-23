@@ -567,7 +567,9 @@ pub fn main(args: Vec<OsString>) -> ! {
 
 /// Records that the compilation `args` ask for is not shared: in the run's
 /// tally, and in the log of the store it builds into, if any. A call that
-/// compiles no crate (`rustc -vV`, cargo's `--print` probe) is not one.
+/// compiles no crate of a package is not one: `rustc -vV`, a `--print`
+/// probe, and a source on stdin, which is how cargo's own probe and build
+/// scripts' (autocfg) ask what the compiler can do.
 fn refused(args: &[OsString], why: &str) {
     let value = |flag: &str| {
         args.iter()
@@ -576,7 +578,7 @@ fn refused(args: &[OsString], why: &str) {
     };
     let probe = args.iter().any(|arg| {
         let arg = arg.to_string_lossy();
-        arg == "--print" || arg.starts_with("--print=")
+        arg == "-" || arg == "--print" || arg.starts_with("--print=")
     });
     let Some(name) = value("--crate-name").filter(|_| !probe) else {
         return;
@@ -1761,7 +1763,14 @@ pub(crate) fn variants(crates: &Path, index: &Path) -> Vec<PathBuf> {
 /// written is lost.
 pub(crate) fn note(crates: &Path, what: &str, name: &str, why: &str) {
     let log = crates.join(LOG);
-    if fs::metadata(&log).is_ok_and(|meta| meta.len() >= LOG_LIMIT) {
+    let full = || fs::metadata(&log).is_ok_and(|meta| meta.len() >= LOG_LIMIT);
+    // Under a lock, and looked at again: of the writers that find it full,
+    // one sets it aside, or the next would put the log just begun over
+    // `log.1`.
+    if full()
+        && let Ok(_lock) = lock_key(crates, LOG)
+        && full()
+    {
         let _ = fs::rename(&log, log.with_extension("1"));
     }
     let now = crate::clock::unix_seconds(std::time::SystemTime::now());
@@ -2367,6 +2376,74 @@ mod tests {
         assert!(of(&outside).is_err());
         // A crate root outside its package.
         assert!(Compilation::of_package(&shared, build.join("elsewhere"), None).is_err());
+    }
+
+    /// What cargo and build scripts ask rustc about, rather than compile, is
+    /// neither counted nor logged; a workspace's own crate is.
+    #[test]
+    fn a_probe_is_not_a_compilation_that_was_refused() {
+        let dir = crate::test_tmp::tempdir();
+        let store = dir.path().join("store");
+        let out = store
+            .join("c2/bc1f29c69ee791/debug/build/num-traits-0123456789abcdef/out")
+            .into_os_string();
+        let out = out.to_str().expect("UTF-8");
+        let log = store.join(DIR).join(LOG);
+        for probe in [
+            &["-vV"][..],
+            &[
+                "-",
+                "--crate-name",
+                "___",
+                "--print=file-names",
+                "--out-dir",
+                out,
+            ],
+            &["--crate-name", "___", "--print", "cfg", "--out-dir", out],
+            // autocfg's, from a build script, with the source on stdin.
+            &[
+                "--crate-name",
+                "autocfg_1f4e_0",
+                "--crate-type=lib",
+                "--out-dir",
+                out,
+                "--emit=llvm-ir",
+                "-",
+            ],
+        ] {
+            refused(&args(probe), "local crate");
+            assert!(!log.exists(), "{probe:?}");
+        }
+        let member = ["--crate-name", "app", "src/lib.rs", "--out-dir", out];
+        refused(&args(&member), "local crate");
+        let logged = fs::read_to_string(&log).expect("a log");
+        assert!(logged.ends_with(" pass app local crate\n"), "{logged}");
+    }
+
+    /// Wrappers that find the log full at once set it aside once: the second
+    /// does not replace `log.1` with the log the first began.
+    #[test]
+    fn a_full_log_is_set_aside_once() {
+        let dir = crate::test_tmp::tempdir();
+        let crates = dir.path().join(DIR);
+        fs::create_dir_all(&crates).expect("a directory");
+        let log = crates.join(LOG);
+        for round in 0..200 {
+            File::create(&log)
+                .and_then(|file| file.set_len(LOG_LIMIT))
+                .expect("a full log");
+            let start = std::sync::Barrier::new(32);
+            std::thread::scope(|scope| {
+                for _ in 0..32 {
+                    scope.spawn(|| {
+                        start.wait();
+                        note(&crates, "hit", "a", "");
+                    });
+                }
+            });
+            let set_aside = fs::metadata(log.with_extension("1")).expect("log.1").len();
+            assert!(set_aside >= LOG_LIMIT, "round {round}: {set_aside}");
+        }
     }
 
     /// The store's build directory `D:\heli-cache\c2\bc1f29c69ee791`, or its

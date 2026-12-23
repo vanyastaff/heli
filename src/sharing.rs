@@ -9,12 +9,13 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
-use std::io::Write;
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
 use crate::config::StoreConfig;
+use crate::store::registry::Registry;
 
 /// The file a run's wrapper and stand-in processes append their decisions
 /// to. The daemon sets it for a run that shares crates.
@@ -22,6 +23,9 @@ pub const TALLY_VAR: &str = "HELI_SHARED_TALLY";
 
 /// How far back `status` and `doctor` look.
 pub const WINDOW_S: u64 = 3600;
+
+/// How much of a log's end is read first.
+const TAIL: u64 = 64 << 10;
 
 /// What was done with one compilation or build-script run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -134,27 +138,16 @@ fn most_first(counts: &BTreeMap<String, u64>) -> impl Iterator<Item = (&str, u64
     sorted.into_iter()
 }
 
-/// The stores whose logs to read: the configured ones, the one of `cwd`,
-/// and `more`, each once.
-pub fn stores(
-    config: &StoreConfig,
-    cwd: &Path,
-    more: impl IntoIterator<Item = PathBuf>,
-) -> Vec<PathBuf> {
-    let mut stores: Vec<PathBuf> = Vec::new();
-    for store in config
-        .paths
-        .iter()
-        .cloned()
-        .chain(crate::store::serving(config, cwd).ok())
-        .chain(more)
-    {
-        if !stores
+/// The stores `status` and `doctor` look at: those heli manages
+/// ([`crate::store::stores`]) and the one of `cwd`, each once.
+pub fn stores(config: &StoreConfig, registry: &Registry, cwd: &Path) -> Vec<PathBuf> {
+    let mut stores = crate::store::stores(config, registry);
+    if let Ok(serving) = crate::store::serving(config, cwd)
+        && !stores
             .iter()
-            .any(|known| crate::store::same_path(known, &store))
-        {
-            stores.push(store);
-        }
+            .any(|known| crate::store::same_path(known, &serving))
+    {
+        stores.push(serving);
     }
     stores
 }
@@ -185,33 +178,46 @@ pub fn many_worktrees(stores: &[PathBuf]) -> Option<(PathBuf, usize)> {
         .max_by_key(|&(_, worktrees)| worktrees)
 }
 
+/// A reason, and how often it was given.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TopReason {
+    pub reason: String,
+    pub count: u64,
+}
+
 /// What the stores' logs say of shared crates over the last [`WINDOW_S`].
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Recent {
     /// Whether `[store] shared_crates` is on.
     pub enabled: bool,
+    /// How far back the counts go, in seconds.
     pub window_s: u64,
     /// Crates linked from an entry.
     pub hits: u64,
     /// Crates that could be shared and were compiled.
     pub misses: u64,
-    /// The most frequent reason a crate was compiled or not shared, and how
-    /// often.
-    pub top_reason: Option<(String, u64)>,
+    /// The most frequent reason of the `misses`. Why a crate is not one
+    /// that can be shared is not among them.
+    pub top_reason: Option<TopReason>,
 }
 
 impl Recent {
     /// The last [`WINDOW_S`] before `now` in the logs of `stores`, and
     /// whether `config` shares crates.
     pub fn gather(config: &StoreConfig, stores: &[PathBuf], now: u64) -> Self {
-        let logs = stores.iter().flat_map(|store| {
+        let since = now.saturating_sub(WINDOW_S);
+        let mut texts = Vec::new();
+        for store in stores {
             let log = store.join(crate::crates::DIR).join(crate::crates::LOG);
-            [log.with_extension("1"), log]
-        });
-        let texts: Vec<String> = logs
-            .filter_map(|log| fs::read(log).ok())
-            .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
-            .collect();
+            let newest = tail(&log, since);
+            // `log.1` ends where `log` begins: nothing of it is in the
+            // window when `log` reaches back beyond it.
+            let beyond = newest.as_ref().is_some_and(|&(_, beyond)| beyond);
+            texts.extend(newest.map(|(text, _)| text));
+            if !beyond {
+                texts.extend(tail(&log.with_extension("1"), since).map(|(text, _)| text));
+            }
+        }
         Self {
             enabled: config.shared_crates,
             ..Self::of_lines(texts.iter().flat_map(|text| text.lines()), now)
@@ -226,26 +232,27 @@ impl Recent {
         };
         let mut reasons = BTreeMap::new();
         for line in lines {
-            let mut fields = line.splitn(4, ' ');
-            let at = fields.next().and_then(|at| at.parse::<u64>().ok());
-            if at.is_none_or(|at| at.saturating_add(WINDOW_S) < now) {
+            if written_at(line).is_none_or(|at| at.saturating_add(WINDOW_S) < now) {
                 continue;
             }
+            let mut fields = line.splitn(4, ' ').skip(1);
             let what = fields.next().unwrap_or_default();
             let why = fields.nth(1).unwrap_or_default();
             match what {
                 "hit" => recent.hits += 1,
-                "miss" => recent.misses += 1,
-                "pass" | "unshared" | "unpublished" => {}
-                _ => continue,
-            }
-            if what != "hit" && !why.is_empty() {
-                *reasons.entry(why.to_owned()).or_insert(0) += 1;
+                "miss" => {
+                    recent.misses += 1;
+                    if !why.is_empty() {
+                        *reasons.entry(why.to_owned()).or_insert(0) += 1;
+                    }
+                }
+                _ => {}
             }
         }
-        recent.top_reason = most_first(&reasons)
-            .next()
-            .map(|(why, count)| (why.to_owned(), count));
+        recent.top_reason = most_first(&reasons).next().map(|(why, count)| TopReason {
+            reason: why.to_owned(),
+            count,
+        });
         recent
     }
 
@@ -274,9 +281,78 @@ impl Recent {
     }
 }
 
+/// When the line of a log was written.
+fn written_at(line: &str) -> Option<u64> {
+    line.split(' ').next()?.parse().ok()
+}
+
+/// The end of `log`, from a line written before `since` or else from its
+/// start, and whether there is such a line: a log is appended to, so what is
+/// before it is older still.
+fn tail(log: &Path, since: u64) -> Option<(String, bool)> {
+    let mut file = File::open(log).ok()?;
+    let length = file.metadata().ok()?.len();
+    let mut span = TAIL;
+    loop {
+        let start = length.saturating_sub(span);
+        file.seek(SeekFrom::Start(start)).ok()?;
+        let mut bytes = Vec::new();
+        (&mut file)
+            .take(length - start)
+            .read_to_end(&mut bytes)
+            .ok()?;
+        if start > 0 {
+            // The first line is cut.
+            let cut = bytes.iter().position(|&byte| byte == b'\n');
+            bytes.drain(..cut.map_or(bytes.len(), |at| at + 1));
+        }
+        let text = String::from_utf8(bytes)
+            .unwrap_or_else(|error| String::from_utf8_lossy(error.as_bytes()).into_owned());
+        let beyond = text
+            .lines()
+            .next()
+            .and_then(written_at)
+            .is_some_and(|at| at < since);
+        if beyond || start == 0 {
+            return Some((text, beyond));
+        }
+        span = span.saturating_mul(4);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn top(reason: &str, count: u64) -> TopReason {
+        TopReason {
+            reason: reason.to_owned(),
+            count,
+        }
+    }
+
+    /// Only the end of a log is read, back to the window's start, and
+    /// `log.1` only when the window reaches into it.
+    #[test]
+    fn a_log_is_read_back_to_the_start_of_the_window() {
+        let dir = crate::test_tmp::tempdir();
+        let store = dir.path().join("store");
+        let log = store.join(crate::crates::DIR).join(crate::crates::LOG);
+        fs::create_dir_all(log.parent().expect("a parent")).expect("a directory");
+        let lines = |at: u64, count: usize| format!("{at} hit a \n").repeat(count);
+        let now = 100_000;
+        let hits =
+            || Recent::gather(&StoreConfig::default(), std::slice::from_ref(&store), now).hits;
+        fs::write(log.with_extension("1"), lines(now - 2, 3)).expect("log.1");
+        // More of the window than is read at first.
+        fs::write(&log, lines(now - 1, 20_000)).expect("log");
+        assert_eq!(hits(), 20_003);
+        // `log` begins before the window: `log.1` is older still.
+        fs::write(&log, lines(1, 20_000) + &lines(now, 2)).expect("log");
+        assert_eq!(hits(), 2);
+        fs::remove_file(&log).expect("remove");
+        assert_eq!(hits(), 3);
+    }
 
     #[test]
     fn a_runs_tally_is_summed_and_removed() {
@@ -323,9 +399,26 @@ garbage
 ";
         let recent = Recent::of_lines(log.lines(), 5004);
         assert_eq!((recent.hits, recent.misses), (1, 2));
-        assert_eq!(recent.top_reason, Some(("no entry".to_owned(), 2)));
+        assert_eq!(recent.top_reason, Some(top("no entry", 2)));
         assert_eq!(recent.percent(), Some(33));
         assert_eq!(Recent::of_lines("".lines(), 5004).percent(), None);
+    }
+
+    /// Each compilation of a workspace's crate is a `pass`: those are not
+    /// why crates that could be shared were not linked.
+    #[test]
+    fn only_a_misses_reason_is_a_top_reason() {
+        let log = "\
+5000 miss a no entry
+5000 unpublished a disk full
+5000 pass b local crate
+5000 pass c local crate
+5000 pass d local crate
+5000 unshared e its key cannot be told
+5000 unshared f its key cannot be told
+";
+        let recent = Recent::of_lines(log.lines(), 5004);
+        assert_eq!(recent.top_reason, Some(top("no entry", 1)));
     }
 
     #[test]

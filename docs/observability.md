@@ -46,9 +46,10 @@ are whole seconds since 1970 (UTC); `status` never starts a daemon.
 - `sharing`: what is shared of [shared crates](build-store.md#shared-crates):
   `enabled` (`[store] shared_crates`), `window_s` (3600), and over that
   window `hits` (crates linked), `misses` (crates compiled to be shared) and
-  `top_reason` (the most frequent reason of a `miss`, `pass` or `unshared`
-  line, and its count; `null` without any). The client fills it in from its
-  configuration and the logs of the stores, with or without a daemon; absent
+  `top_reason`, `{"reason": "no entry", "count": 2}`: the most frequent
+  reason of the `misses`, `null` without any. The client fills it in from its
+  configuration and the logs of the stores heli manages and of the one that
+  serves the working directory, with or without a daemon; absent
   when the configuration cannot be read. The text form is the `sharing`
   line: `sharing off`, or `sharing on, …`;
 - `runs`: one entry per run, with `id`, `worktree` (the nearest directory

@@ -891,7 +891,8 @@ build scripts](#shared-build-scripts)). It is set aside as `log.1` at 4 MiB.
 - **`doctor`** notes sharing that is off where several worktrees of one
   repository build in the stores (`sharing-off`), and sharing that linked
   under 5 % of at least 20 compilations over the last hour, with the most
-  common reason (`sharing-misses`).
+  common reason of those compiled (`sharing-misses`). It reads the same
+  stores as `status`.
 
 When rustc, run through the wrapper, fails on a damaged crate file (E0786,
 or "only metadata stub"), the wrapper adds each `--extern` file's size and

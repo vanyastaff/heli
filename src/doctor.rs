@@ -318,7 +318,10 @@ pub fn gather(cwd: &Path) -> Inputs {
             let floor = store.floor_mb?.saturating_mul(1 << 20);
             Some((crate::store::volume::free(dir)?, floor))
         });
-        let stores = crate::sharing::stores(&store, cwd, []);
+        let registry = crate::locations::Locations::resolve()
+            .map(|locations| crate::store::registry::Registry::load(&locations.state_dir))
+            .unwrap_or_default();
+        let stores = crate::sharing::stores(&store, &registry, cwd);
         inputs.sharing = Some(crate::sharing::Recent::gather(
             &store,
             &stores,
@@ -847,7 +850,7 @@ pub fn diagnose(inputs: &Inputs) -> Report {
             let reason = sharing
                 .top_reason
                 .as_ref()
-                .map(|(why, count)| format!(" The most common reason: {why} ({count})."))
+                .map(|top| format!(" The most common reason: {} ({}).", top.reason, top.count))
                 .unwrap_or_default();
             add(
                 "sharing-misses",
@@ -1030,7 +1033,10 @@ mod tests {
                 enabled,
                 hits,
                 misses,
-                top_reason: Some(("no entry".to_owned(), misses)),
+                top_reason: Some(crate::sharing::TopReason {
+                    reason: "no entry".to_owned(),
+                    count: misses,
+                }),
                 ..crate::sharing::Recent::default()
             }),
             worktrees,

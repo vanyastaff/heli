@@ -1293,3 +1293,72 @@ fn a_run_and_status_say_what_was_shared() {
         "{text}"
     );
 }
+
+/// A test run builds and then tests: one line, with the build's counts.
+#[test]
+fn a_nextest_run_says_once_what_its_build_shared() {
+    support::require_nextest();
+    let fixture = Fixture::new("basic");
+    let store = fixture.path("store");
+    fixture.configure(&format!(
+        "[store]\npaths = ['{}']\nshared_crates = true\n",
+        store.display()
+    ));
+    let vendor = vendor(&fixture);
+    let first = project(&fixture, "first", &vendor);
+    let second = project(&fixture, "second", &vendor);
+    heli_in(&fixture, &first, &["build"]);
+
+    let output = fixture
+        .heli(["--cache", "off", "nextest", "run"])
+        .current_dir(&second)
+        .env_remove("CARGO_TARGET_DIR")
+        .output()
+        .expect("run heli");
+    assert_success(&output, "cargo heli nextest run");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(stderr.matches("shared crates:").count(), 1, "{stderr}");
+    // The consumer twice: its library and its test harness.
+    assert!(
+        stderr.contains("shared crates: 3 linked, 0 compiled, 2 not shareable (local crate 2)"),
+        "{stderr}"
+    );
+}
+
+/// `doctor` reads the stores and their owners: with sharing off, two
+/// worktrees of one repository that build in a store are reported.
+#[test]
+fn doctor_reports_sharing_off_where_two_worktrees_build() {
+    let fixture = Fixture::new("basic");
+    let store = fixture.path("store");
+    fixture.configure(&format!("[store]\npaths = ['{}']\n", store.display()));
+    let vendor = vendor(&fixture);
+    let first = project(&fixture, "first", &vendor);
+    commit(&first);
+    let second = fixture.path("second");
+    let git = std::process::Command::new("git")
+        .args(["worktree", "add", "--quiet"])
+        .arg(&second)
+        .current_dir(&first)
+        .output()
+        .expect("run git worktree add");
+    assert_success(&git, "git worktree add");
+    heli_in(&fixture, &first, &["build"]);
+    heli_in(&fixture, &second, &["build"]);
+
+    let output = fixture
+        .heli(["doctor", "--json"])
+        .current_dir(&first)
+        .output()
+        .expect("run heli doctor");
+    assert_success(&output, "cargo heli doctor --json");
+    let report: Value = serde_json::from_slice(&output.stdout).expect("a JSON report");
+    let off = report["findings"]
+        .as_array()
+        .expect("findings")
+        .iter()
+        .find(|finding| finding["id"] == "sharing-off")
+        .unwrap_or_else(|| panic!("no sharing-off in {report}"));
+    let message = off["message"].as_str().expect("a message");
+    assert!(message.contains("2 worktrees"), "{message}");
+}
