@@ -851,20 +851,57 @@ fn chatter_lines(numbers: impl IntoIterator<Item = u32>, stdout: bool) -> String
 fn compact_exec_output_keeps_the_head_and_the_tail() {
     let fixture = Fixture::new("basic");
     let (output, run) = chatter(&fixture, &["exec", "--"], &["100", "pace=20"]);
-    let head = 1..=20;
-    let tail = 41..=100;
+    // Which line of one stream comes before which of the other is up to
+    // how heli reads the two pipes: the pace only makes it likely. On a
+    // loaded host (Windows CI) a few lines are counted out of turn, so the
+    // test checks what holds whatever the order across the streams.
+    let stdout = text(&output.stdout);
+    let stderr = support::without_footer(&output.stderr);
+    let marker = format!("cargo-heli: 20 lines cut (cargo heli log {run} has them all)");
+    let (before, after) = stderr
+        .split_once(&format!("{marker}\n"))
+        .unwrap_or_else(|| panic!("no marker: {stderr}"));
+    let numbers = |text: &str, suffix: &str| -> Vec<u32> {
+        text.lines()
+            .map(|line| {
+                line.strip_prefix("line ")
+                    .and_then(|rest| rest.trim_end_matches('\r').strip_suffix(suffix))
+                    .and_then(|number| number.parse().ok())
+                    .unwrap_or_else(|| panic!("not a chatter line: {line:?}"))
+            })
+            .collect()
+    };
+    let out = numbers(&stdout, " out");
+    let (err_head, err_tail) = (numbers(before, " err"), numbers(after, " err"));
+    // Each stream keeps its own order, and its own lines.
+    for (shown, odd) in [
+        (&out, true),
+        (&[err_head.clone(), err_tail.clone()].concat(), false),
+    ] {
+        assert!(shown.is_sorted_by(|a, b| a < b), "{shown:?}");
+        assert!(shown.iter().all(|i| (i % 2 == 1) == odd), "{shown:?}");
+    }
+    // 80 lines shown of 100, the first and the last of each stream among
+    // them; on stderr the marker parts the head from the tail.
     assert_eq!(
-        text(&output.stdout),
-        chatter_lines(head.clone().chain(tail.clone()), true)
+        out.len() + err_head.len() + err_tail.len(),
+        80,
+        "{stdout}{stderr}"
     );
+    assert_eq!((out.first(), out.last()), (Some(&1), Some(&99)), "{stdout}");
     assert_eq!(
-        support::without_footer(&output.stderr),
-        format!(
-            "{}cargo-heli: 20 lines cut (cargo heli log {run} has them all)\n{}",
-            chatter_lines(head, false),
-            chatter_lines(tail, false)
-        )
+        (err_head.first(), err_tail.last()),
+        (Some(&2), Some(&100)),
+        "{stderr}"
     );
+    assert!(err_head.last() < err_tail.first(), "{stderr}");
+    // The 20 cut are those between the head and the tail: lines 21 to 40
+    // without load, give or take a few counted out of turn.
+    let shown: Vec<u32> = [out, err_head, err_tail].concat();
+    let cut: Vec<u32> = (1..=100).filter(|i| !shown.contains(i)).collect();
+    assert_eq!(cut.len(), 20, "{cut:?}");
+    assert!(cut.iter().all(|i| (11..=50).contains(i)), "{cut:?}");
+
     let logged = log(&fixture, &[&run]);
     support::assert_success(&logged, "cargo heli log");
     assert_eq!(text(&logged.stdout), chatter_lines(1..=100, true));
