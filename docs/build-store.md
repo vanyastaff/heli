@@ -673,7 +673,9 @@ worktree git cannot stage gets no recycled directory.
   link the donor's code. heli tries the next orphan, and else the worktree
   builds cold. The cost of the `OUT_DIR` invalidations is to be measured.
 - **Precise.** The donor has a *source-state record*: the raw content's
-  SHA-256 digest, Git blob id, size and mtime of every tracked or untracked file.
+  BLAKE3 digest, Git blob id, size and mtime of every tracked or untracked
+  file. The record names its digest algorithm: one with another, or with
+  none (an earlier heli's), is not used, and heli says so.
   - **File times and the clock.** A file's mtime can be earlier than the
     moment, by the clock heli reads, at which it was written: the kernel
     dates a write by a coarse clock, up to a tick (some milliseconds)
@@ -743,7 +745,7 @@ worktree git cannot stage gets no recycled directory.
     and precise mode becomes unnecessary. The path scan does not.
 
   The record is `.heli/sources` in the build directory, JSON, replaced
-  whole: `{"taken_at":…,"files":{"<path>":{"blob":…,"content":…,"size":…,"mtime":…}}}`,
+  whole: `{"hash":"blake3","taken_at":…,"files":{"<path>":{"blob":…,"content":…,"size":…,"mtime":…}}}`,
   each path from the top of the worktree as git writes it, times in
   nanoseconds since 1970. `taken_at` is read before anything else, so a
   build that starts meanwhile makes the record stale, its files dated at

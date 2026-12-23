@@ -4,12 +4,15 @@
 //! can look to cargo as that one did.
 //!
 //! ```json
-//! {"taken_at":1791911112123456700,
+//! {"hash":"blake3","taken_at":1791911112123456700,
 //!  "files":{"app/src/main.rs":{"blob":"3b18e512dba79e4c8300dd08aeb37f8e728b8dad",
-//!                              "content":"<raw SHA-256 digest>",
+//!                              "content":"<raw BLAKE3 digest>",
 //!                              "size":423,"mtime":1791910980000000000}}}
 //! ```
 //!
+//! - `hash`: the algorithm of the content digests. A record with another, or
+//!   with none (an earlier heli's, whose digests may be SHA-256), matches no
+//!   file, and is not used;
 //! - `taken_at`: when it was taken, before anything was read;
 //! - `files`: every tracked or untracked file of the worktree (ignored ones
 //!   are not), by its path from the worktree's top as git writes it: its
@@ -81,9 +84,16 @@ use crate::source;
 /// docs).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Record {
+    /// The algorithm of the content digests ([`HASH`]); empty in records
+    /// written before it was recorded.
+    #[serde(default)]
+    pub hash: String,
     pub taken_at: u64,
     pub files: BTreeMap<String, Recorded>,
 }
+
+/// The algorithm of the content digests a record holds (`crate::source`).
+const HASH: &str = "blake3";
 
 /// A file as the record holds it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -135,8 +145,12 @@ pub fn write(build_dir: &Path, worktree: &Path, probe: &Probe) -> Result<bool, S
             files.insert(staged.path, recorded);
         }
     }
-    let text =
-        serde_json::to_vec(&Record { taken_at, files }).map_err(|error| error.to_string())?;
+    let record = Record {
+        hash: HASH.to_owned(),
+        taken_at,
+        files,
+    };
+    let text = serde_json::to_vec(&record).map_err(|error| error.to_string())?;
     // A name of this write's own, so that two writers never share a file.
     static WRITES: AtomicU64 = AtomicU64::new(0);
     let temporary = dir.join(format!(
@@ -167,6 +181,14 @@ pub fn valid(build_dir: &Path) -> Option<Record> {
 pub fn valid_after(build_dir: &Path, last: LastBuild) -> Option<Record> {
     let text = std::fs::read(path(build_dir)).ok()?;
     let record: Record = serde_json::from_slice(&text).ok()?;
+    if record.hash != HASH {
+        // Said, or the rebuild of every local crate has no reason given.
+        eprintln!(
+            "cargo-heli: {} is from another version of heli, with other digests: not used",
+            path(build_dir).display()
+        );
+        return None;
+    }
     (record.taken_at >= last.until && record.files.values().all(|file| file.content.is_some()))
         .then_some(record)
 }
@@ -508,6 +530,24 @@ mod tests {
     use std::time::{Duration, SystemTime};
 
     use super::{last_build, nanos};
+
+    /// A record of an earlier heli holds digests of another algorithm: it
+    /// matches no file, so it is not one to use.
+    #[test]
+    fn a_record_without_the_digests_algorithm_does_not_count() {
+        let build = tempfile::tempdir().expect("a build directory");
+        std::fs::create_dir(build.path().join(".heli")).expect("create .heli");
+        let record = |hash: &str| {
+            let text = format!(
+                r#"{{{hash}"taken_at":9000000000000000000,"files":{{"a.rs":{{"blob":"0","content":"0","size":1,"mtime":1}}}}}}"#
+            );
+            std::fs::write(super::path(build.path()), text).expect("write a record");
+            super::valid(build.path())
+        };
+        assert!(record("").is_none(), "an earlier heli's record was used");
+        assert!(record(r#""hash":"sha256","#).is_none());
+        assert!(record(r#""hash":"blake3","#).is_some());
+    }
 
     /// A file still open for writing is dated by its last write, not by
     /// what its directory entry says: on Windows that entry keeps the time
