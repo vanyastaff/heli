@@ -1593,8 +1593,8 @@ const LEFTOVER: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 6
 
 /// Removes from the `.crates/` of `store` what no entry is made of and
 /// nothing accounts for: what killed compilations and build-script runs
-/// left in [`STAGING`], entries without a record, and the lists of keys
-/// that have no entry left. `gc` and the daemon's eviction call it.
+/// left in [`STAGING`], entries without a record, the lists of keys that
+/// have no entry left, and old locks of keys without a list. `gc` and the daemon's eviction call it.
 pub fn sweep(store: &Path) {
     let crates = store.join(DIR);
     let old = |path: &Path| {
@@ -1665,6 +1665,22 @@ pub fn sweep(store: &Path) {
             if gone() && free(&crates.join(".locks").join(key)).is_some_and(|_held| gone()) {
                 remove(&index);
             }
+        }
+    }
+    // The lock of a key that has had no entry for a while. (One who opened
+    // it before it went locks a file of its own: two compile the key at
+    // once, which publishing allows.)
+    for path in listed(&crates.join(".locks")) {
+        let listed = path.file_name().is_none_or(|key| {
+            [VARIANTS, crate::scripts::INDEX]
+                .iter()
+                .any(|lists| crates.join(lists).join(key).is_file())
+        });
+        if !listed
+            && old(&path)
+            && let Some(_held) = free(&path)
+        {
+            remove(&path);
         }
     }
 }

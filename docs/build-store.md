@@ -865,8 +865,9 @@ build faster and never fail it.
 An entry is made in `.crates/.staging`, in a directory whose lock the
 compiler's wrapper holds. A killed compilation (`cancel`, `stop --now`)
 leaves it behind: `gc`, and the daemon as it evicts, delete the staging
-directories no process holds, along with entries that have no record and
-the lists of keys that have no entry left. Those bytes are not part of the
+directories no process holds, along with entries that have no record,
+the lists of keys that have no entry left, and the key locks, a day old,
+of keys that have no list. Those bytes are not part of the
 budget: nothing but a live compilation keeps them.
 
 Accounting counts an entry's files once, in `.crates/`, by link count:

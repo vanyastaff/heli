@@ -1075,12 +1075,28 @@ fn gc_removes_what_a_killed_compilation_left() {
     write(&staging.join("1-dead.lock"), "");
     let live = std::fs::File::create(staging.join("2-live.lock")).expect("a lock");
     live.lock().expect("hold the lock");
+    // The locks of keys: one of a key long without an entry, one held.
+    let locks = store.join(".crates").join(".locks");
+    let day_old = std::time::SystemTime::now() - std::time::Duration::from_secs(48 * 60 * 60);
+    let [unused, held] = ["0123abcd", "4567ef01"].map(|key| {
+        write(&locks.join(key), "");
+        let lock = std::fs::File::options()
+            .write(true)
+            .open(locks.join(key))
+            .expect("a lock");
+        lock.set_modified(day_old).expect("date the lock");
+        lock
+    });
+    held.lock().expect("hold the lock");
+    drop(unused);
 
     let output = fixture.heli(["gc"]).output().expect("run heli gc");
     assert_success(&output, "cargo heli gc");
 
     assert!(!staging.join("1-dead").exists(), "the dead staging stayed");
     assert!(!staging.join("1-dead.lock").exists());
+    assert!(!locks.join("0123abcd").exists(), "an unused lock stayed");
+    assert!(locks.join("4567ef01").exists(), "a held lock was removed");
     assert!(
         staging.join("2-live").is_dir(),
         "a live staging was removed"
