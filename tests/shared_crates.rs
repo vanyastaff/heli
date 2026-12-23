@@ -1045,6 +1045,16 @@ fn builds_that_differ_in_a_variable_keep_their_own_entries() {
     build("third", "1");
 
     assert_eq!(entries_of(&store, "heli_env_dep"), 2);
+    let log = std::fs::read_to_string(store.join(".crates").join("log")).expect("the log");
+    let logged = |what: &str| {
+        log.lines()
+            .filter(|line| {
+                let mut words = line.split_whitespace().skip(1);
+                words.next() == Some(what) && words.next() == Some("heli_env_dep")
+            })
+            .count()
+    };
+    assert_eq!((logged("miss"), logged("hit")), (2, 1), "{log}");
     for (entry, record) in &first {
         assert_eq!(
             entries(&store)
