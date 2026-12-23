@@ -132,6 +132,8 @@ two: the retiring record lists each run's worktree, class and, for a keyed
 run, a digest of the source state it was admitted with, and a run of the
 new daemon waits for those in its worktree that conflict with it, saying
 so on stderr and in `status` (`waiting_for`). It looks again every 200 ms.
+The new daemon's log retention skips the records of the runs that record
+lists, and the retiring daemon prunes none.
 A retiring daemon that cannot write its record holds nothing for the new
 one, and says so in its log.
 

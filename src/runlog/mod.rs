@@ -36,7 +36,9 @@
 //! is created and the oldest records are deleted first until at most
 //! [`Limits::runs`] remain, the new one included, and the others take at
 //! most [`Limits::bytes`]. Records of runs in flight, and records that
-//! clients following a run read ([`RunLog::pin`]), are never deleted.
+//! clients following a run read ([`RunLog::pin`]), are never deleted, nor
+//! those of the runs a retiring daemon has in flight; a daemon that handed
+//! over deletes none ([`RunLog::sparing`]).
 //! Oldest means lowest run number: run ids only grow (`daemon::registry`).
 
 pub mod select;
@@ -116,6 +118,9 @@ pub struct RunLog {
     /// Runs whose records are being written or read by clients following
     /// them, with how many uses each: retention skips them.
     live: Mutex<BTreeMap<u64, usize>>,
+    /// The runs of other daemons that retention skips; `None` for all of
+    /// them ([`RunLog::sparing`]).
+    spared: Box<dyn Fn() -> Option<Vec<u64>> + Send + Sync>,
 }
 
 impl RunLog {
@@ -124,7 +129,21 @@ impl RunLog {
             dir,
             limits,
             live: Mutex::new(BTreeMap::new()),
+            spared: Box::new(|| Some(Vec::new())),
         }
+    }
+
+    /// Has retention ask `spared`, before it prunes, for the runs that other
+    /// daemons are writing (a retiring daemon's, docs/daemon.md,
+    /// "Handover"), which this one cannot see among its own: it skips them.
+    /// On `None` it prunes nothing, since records other daemons are writing
+    /// are not this one's to tell.
+    pub fn sparing(
+        mut self,
+        spared: impl Fn() -> Option<Vec<u64>> + Send + Sync + 'static,
+    ) -> Self {
+        self.spared = Box::new(spared);
+        self
     }
 
     /// Keeps the record of `run`, whether it exists yet or not, from being
@@ -188,6 +207,9 @@ impl RunLog {
     /// Deletes the oldest records, except those in use (`live`), until
     /// there is room for one more within the limits.
     fn prune(&self, live: &BTreeMap<u64, usize>) {
+        let Some(spared) = (self.spared)() else {
+            return;
+        };
         let Ok(entries) = std::fs::read_dir(&self.dir) else {
             return;
         };
@@ -207,7 +229,10 @@ impl RunLog {
             if count < self.limits.runs && bytes <= self.limits.bytes {
                 break;
             }
-            if !live.contains_key(&number) && std::fs::remove_file(path).is_ok() {
+            if !live.contains_key(&number)
+                && !spared.contains(&number)
+                && std::fs::remove_file(path).is_ok()
+            {
                 count -= 1;
                 bytes -= size;
             }

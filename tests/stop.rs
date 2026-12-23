@@ -266,3 +266,34 @@ fn a_new_daemons_fmt_waits_for_a_retiring_daemons_run() {
     let stderr = text(&output.stderr);
     assert!(stderr.contains(&held), "{stderr}");
 }
+
+/// The new daemon's log retention leaves the records of the runs a
+/// retiring daemon still writes, however low the limits.
+#[test]
+fn retention_keeps_a_retiring_daemons_run_records() {
+    let fixture = Fixture::new("basic");
+    fixture.configure("[log]\nruns = 1\n");
+    let gate = fixture.path("gate");
+    let (call, pid) = gated_run(&fixture, &gate);
+    let held = runs(&fixture.status())[0]["id"]
+        .as_str()
+        .expect("an id")
+        .to_owned();
+    let record = fixture.state_dir().join("runs").join(format!("{held}.log"));
+    fixture.wait_for_status("the run's record", |_| record.exists());
+    let output = fixture.heli(["stop"]).output().expect("run heli stop");
+    assert_success(&output, "cargo heli stop");
+    fixture.wait_for_status("the daemon to hand over", |status| {
+        status["daemon"].is_null() && status["retiring"][0]["pid"] == pid
+    });
+
+    // Its record is the oldest, and more than the limit allows.
+    daemon(&fixture);
+    daemon(&fixture);
+    assert!(record.exists(), "{held}: the record was pruned");
+
+    std::fs::write(&gate, "").expect("open the gate");
+    assert_success(&finish(call), "the run in flight");
+    let logged = fixture.heli(["log", &held]).output().expect("run heli log");
+    assert_success(&logged, "cargo heli log");
+}

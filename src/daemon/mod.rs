@@ -183,7 +183,12 @@ pub fn main() -> ! {
         pool,
         governor,
         events,
-        runlog: RunLog::new(locations.run_logs(), Limits::configured(&config.log)),
+        runlog: RunLog::new(locations.run_logs(), Limits::configured(&config.log)).sparing({
+            let retiring_dir = locations.retiring_dir();
+            let handed_over = Arc::clone(&handed_over);
+            // A daemon that handed over leaves retention to the new one.
+            move || (!handed_over.load(Ordering::SeqCst)).then(|| runs_of_retiring(&retiring_dir))
+        }),
         results: results::Store::new(&locations.state_dir),
         lifecycle: Mutex::new(Lifecycle::default()),
         started_at: SystemTime::now(),
@@ -357,6 +362,16 @@ fn fail(log: Option<&Log>, error: &str) -> ! {
         None => eprintln!("cargo-heli daemon: {error}"),
     }
     std::process::exit(1)
+}
+
+/// The numbers of the runs that the retiring daemons in `dir` have in
+/// flight.
+fn runs_of_retiring(dir: &Path) -> Vec<u64> {
+    retiring::runs_elsewhere(dir)
+        .into_iter()
+        .filter_map(|(_, run)| run.id.parse::<RunId>().ok())
+        .map(|run| run.number())
+        .collect()
 }
 
 /// Opens the host pool, of the size configured, or exits with failure.

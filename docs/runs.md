@@ -786,7 +786,8 @@ that passed with nothing to say reads as what it did, not as nothing
   `log` prints as they are). heli keeps the last 200 run logs or 2 GB,
   whichever limit is hit first: when a run starts, the oldest records
   (lowest run number) are deleted first. The record of a run in flight is
-  never deleted.
+  never deleted, also one of a retiring daemon's ([daemon](daemon.md),
+  "Handover").
 
 **Reruns** (#91). `cargo heli rerun <run>` runs a recorded run again: the
 command line of its start event, from its working directory, with the
