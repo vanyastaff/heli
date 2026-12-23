@@ -227,18 +227,30 @@ impl Run {
     /// code.
     fn run(&self, args: &[OsString]) -> i32 {
         let Some(key) = self.key(args) else {
+            self.note("script-unshared", "its key cannot be told");
             forget_restored(&self.out);
             return plain(&self.program, args);
         };
-        if self.hit(&key) {
+        if self.hit(&key).is_ok() {
             return 0;
         }
         // One run of a key at a time: a second waits, then replays it.
         let lock = crates::lock_key(&self.crates, &key);
-        if lock.is_ok() && self.hit(&key) {
-            return 0;
-        }
+        let missed = match &lock {
+            Ok(_) => match self.hit(&key) {
+                Ok(()) => return 0,
+                Err(why) => why,
+            },
+            Err(error) => format!("no lock for its key: {error}"),
+        };
+        self.note("script-miss", &missed);
         self.miss(args, &key)
+    }
+
+    /// Notes in the store's log what was done with this script, and why.
+    fn note(&self, what: &str, why: &str) {
+        let name = std::env::var("CARGO_PKG_NAME").unwrap_or_default();
+        crates::note(&self.crates, what, &name, why);
     }
 
     /// The key of this run: what decides it before the program says what
@@ -358,49 +370,64 @@ impl Run {
     }
 
     /// Replays a kept run of `key` whose variables and files are as it
-    /// recorded them; whether one was.
-    fn hit(&self, key: &str) -> bool {
+    /// recorded them; else why the newest of them does not serve.
+    fn hit(&self, key: &str) -> Result<(), String> {
+        let mut newest = None;
         for entry in self.kept(key).into_iter().rev() {
             let meta: Option<Meta> = fs::read(entry.join("meta.json"))
                 .ok()
                 .and_then(|bytes| serde_json::from_slice(&bytes).ok());
-            let Some(meta) = meta else {
+            let Some(meta) = meta.filter(|meta| meta.schema == SCHEMA) else {
+                newest.get_or_insert_with(|| "a kept run has no record".to_owned());
                 continue;
             };
-            if meta.schema != SCHEMA || !self.still(&meta) || !whole(&entry, &meta) {
+            if let Some(changed) = self.changed(&meta) {
+                newest.get_or_insert(changed);
+                continue;
+            }
+            if !whole(&entry, &meta) {
+                newest.get_or_insert_with(|| "a kept run's files are not whole".to_owned());
                 continue;
             }
             let (Ok(stdout), Ok(stderr)) = (
                 fs::read(entry.join("stdout")),
                 fs::read(entry.join("stderr")),
             ) else {
+                newest.get_or_insert_with(|| "a kept run cannot be read".to_owned());
                 continue;
             };
-            if self.restore(&entry, &meta).is_err() {
+            if let Err(error) = self.restore(&entry, &meta) {
                 // Half an `OUT_DIR` is none: the program builds it.
                 let _ = empty(&self.out);
+                newest.get_or_insert_with(|| format!("cannot restore a kept run: {error}"));
                 continue;
             }
             let _ = std::io::stderr().write_all(&self.placed(&stderr));
             let _ = std::io::stdout().write_all(&self.placed(&stdout));
             // Its last use, for eviction.
             let _ = File::create(entry.join("used"));
-            return true;
+            self.note("script-hit", "");
+            return Ok(());
         }
-        false
+        Err(newest.unwrap_or_else(|| "no kept run".to_owned()))
     }
 
-    /// Whether the variables and files `meta` recorded are as they were.
-    fn still(&self, meta: &Meta) -> bool {
-        meta.env.iter().all(|(name, value)| {
+    /// The first variable or file `meta` recorded that is not as it was.
+    fn changed(&self, meta: &Meta) -> Option<String> {
+        let variable = meta.env.iter().find(|(name, value)| {
             std::env::var(name)
                 .ok()
                 .map(|now| self.placeheld_text(&now))
-                == *value
-        }) && meta
-            .read
-            .iter()
-            .all(|(path, digest)| crates::digest_of(Path::new(&self.placed_text(path))) == *digest)
+                != *value
+        });
+        if let Some((name, _)) = variable {
+            return Some(format!("the variable {name} differs"));
+        }
+        meta.read.iter().find_map(|(path, digest)| {
+            let path = self.placed_text(path);
+            (crates::digest_of(Path::new(&path)) != *digest)
+                .then(|| format!("the file {path} differs"))
+        })
     }
 
     /// Makes `OUT_DIR` a copy of what `entry` holds, with this build
@@ -464,8 +491,11 @@ impl Run {
         if !status.success() {
             return status.code().unwrap_or(1);
         }
-        // A run that cannot be kept is still a run that succeeded.
-        let _ = self.keep(key, &stdout, &stderr);
+        // A run that cannot be kept is still a run that succeeded. cargo
+        // shows no stderr of a script that did: the log says why.
+        if let Err(error) = self.keep(key, &stdout, &stderr) {
+            self.note("script-unkept", &error.to_string());
+        }
         0
     }
 
@@ -1032,10 +1062,10 @@ mod tests {
         let entry = run.kept("0123abcd").pop().expect("an entry");
         fs::remove_file(entry.join("out").join("a.h")).unwrap();
 
-        assert!(!run.hit("0123abcd"), "half a run was replayed");
+        assert!(run.hit("0123abcd").is_err(), "half a run was replayed");
 
         run.keep("0123abcd", b"", b"").expect("kept again");
-        assert!(run.hit("0123abcd"));
+        assert_eq!(run.hit("0123abcd"), Ok(()));
         assert!(entry.join("out").join("a.h").is_file());
     }
 

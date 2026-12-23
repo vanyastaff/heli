@@ -826,25 +826,9 @@ impl Compilation {
         Err(why.unwrap_or_else(|| "no entry".to_owned()))
     }
 
-    /// Adds a line to the store's [`LOG`]: what was done with this crate,
-    /// and why. A line that cannot be written is lost.
+    /// [`note`]s what was done with this crate, and why.
     fn note(&self, what: &str, why: &str) {
-        let log = self.crates.join(LOG);
-        if fs::metadata(&log).is_ok_and(|meta| meta.len() >= LOG_LIMIT) {
-            let _ = fs::rename(&log, log.with_extension("1"));
-        }
-        let now = crate::clock::unix_seconds(std::time::SystemTime::now());
-        let why = why.replace(['\n', '\r'], " ");
-        let line = format!("{now} {what} {} {why}\n", self.crate_name);
-        // One write of a line, appended: lines of concurrent compilers do
-        // not mix.
-        let _ = fs::create_dir_all(&self.crates).and_then(|()| {
-            File::options()
-                .create(true)
-                .append(true)
-                .open(&log)?
-                .write_all(line.as_bytes())
-        });
+        note(&self.crates, what, &self.crate_name, why);
     }
 
     /// Puts `from` at `to`, noting where it could only be copied.
@@ -1051,7 +1035,11 @@ impl Compilation {
             .and_then(|heli| fs::copy(heli, &cargo_runs))
             .and_then(|_| File::options().write(true).open(&cargo_runs))
             .and_then(|file| file.set_modified(written));
-        if stood_in.is_err() {
+        if let Err(error) = stood_in {
+            self.note(
+                "script-unshared",
+                &format!("heli cannot stand in for it: {error}"),
+            );
             remove(&cargo_runs);
             let _ = fs::rename(&program, &cargo_runs);
         }
@@ -1531,6 +1519,28 @@ pub(crate) fn variants(crates: &Path, index: &Path) -> Vec<PathBuf> {
         .filter(|line| line.len() > 2 && line.bytes().all(|byte| byte.is_ascii_hexdigit()))
         .map(|line| crates.join(&line[..2]).join(&line[2..]))
         .collect()
+}
+
+/// Adds a line to the [`LOG`] in `crates`: what was done with the crate or
+/// build script of the package `name`, and why. A line that cannot be
+/// written is lost.
+pub(crate) fn note(crates: &Path, what: &str, name: &str, why: &str) {
+    let log = crates.join(LOG);
+    if fs::metadata(&log).is_ok_and(|meta| meta.len() >= LOG_LIMIT) {
+        let _ = fs::rename(&log, log.with_extension("1"));
+    }
+    let now = crate::clock::unix_seconds(std::time::SystemTime::now());
+    let why = why.replace(['\n', '\r'], " ");
+    let line = format!("{now} {what} {name} {why}\n");
+    // One write of a line, appended: lines of concurrent compilers do not
+    // mix.
+    let _ = fs::create_dir_all(crates).and_then(|()| {
+        File::options()
+            .create(true)
+            .append(true)
+            .open(&log)?
+            .write_all(line.as_bytes())
+    });
 }
 
 /// The lock of `key`, held while the returned file is open: one

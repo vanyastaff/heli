@@ -555,6 +555,16 @@ fn a_build_script_runs_once_for_every_build_directory() {
     assert_eq!(ran(), 2);
     let flavors: Vec<String> = out_dirs().into_iter().map(|(_, flavor)| flavor).collect();
     assert_eq!(flavors.iter().filter(|flavor| flavor.is_empty()).count(), 1);
+
+    // What was done with the script's runs is said in the store's log.
+    let log = std::fs::read_to_string(store.join(".crates").join("log")).expect("the log");
+    for what in [
+        "script-miss heli-script-dep no kept run",
+        "script-miss heli-script-dep the variable HELI_TEST_FLAVOR differs",
+        "script-hit heli-script-dep",
+    ] {
+        assert!(log.contains(what), "no `{what}` in:\n{log}");
+    }
 }
 
 /// Without `shared_scripts`, each build directory runs the script itself.

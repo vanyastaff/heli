@@ -847,7 +847,9 @@ in that spelling.
 compilation it shares: `hit`; `miss`, with why the newest entry of its key
 did not serve; `copy`, where a file could not be hard-linked (another
 volume, NTFS's limit of 1023 links); `unshared` and `unpublished`, with
-why. It is set aside as `log.1` at 4 MiB. `status` does not summarise it
+why. A build script's runs have `script-hit`, `script-miss` and, when a run
+is not kept, `script-unkept` or `script-unshared`, each with why ([shared
+build scripts](#shared-build-scripts)). It is set aside as `log.1` at 4 MiB. `status` does not summarise it
 yet.
 
 When rustc, run through the wrapper, fails on a damaged crate file (E0786,
