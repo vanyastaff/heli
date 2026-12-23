@@ -191,6 +191,10 @@ fn one_daemon_serves_two_concurrent_calls() {
 fn many_calls_at_once_all_reach_the_daemon() {
     const CALLS: usize = 32;
     let fixture = Fixture::new("basic");
+    // Every exec takes a command slot. With fewer slots than calls (the
+    // default is the CPU count) the late ones wait and are told so, a note
+    // this test is not about: it is about reaching the daemon at all.
+    fixture.configure(&format!("[pool]\nslots = {}\n", CALLS * 2));
     let echo = fixture.echo_args();
     for wave in ["with no daemon yet", "with a daemon"] {
         let calls: Vec<Child> = (0..CALLS)

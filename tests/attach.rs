@@ -332,6 +332,10 @@ fn a_call_again_after_a_killed_one_attaches_to_its_build() {
 #[test]
 fn a_different_command_starts_a_run_of_its_own() {
     let fixture = Fixture::new("basic");
+    // Five execs hold a command slot each at once. With fewer slots (the
+    // default is the CPU count: 3 on a macOS runner) the late ones wait and
+    // are told so, which is not the notice this test rules out.
+    fixture.configure("[pool]\nslots = 16\n");
     let echo = fixture.echo_args();
     let gate = fixture.path("gate");
     let other_worktree = fixture.path("other-worktree");
