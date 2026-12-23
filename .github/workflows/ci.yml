@@ -37,9 +37,6 @@ jobs:
       # Cargo's build directory layout changed in 1.100, and the test job
       # builds only the new one. These targets build real workspaces and
       # read what cargo left in them, so here they cover the old layout.
-      - uses: taiki-e/install-action@v2
-        with:
-          tool: cargo-nextest
       - name: Test the build store on the minimum supported cargo
         run: >-
           cargo +1.99.0 test --locked --no-fail-fast
