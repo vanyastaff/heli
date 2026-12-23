@@ -260,8 +260,8 @@ fn a_nested_exec_does_not_need_a_second_command_slot() {
     );
 }
 
-/// Starts an exec of `echo` that waits for the gate `<name>.gate`, as
-/// started from inside `parent` when one is given.
+/// Starts an exec of `echo` that waits for the gate `<name>.gate`, with
+/// `env` added: what its parent run would give it, for a nested one.
 fn start_exec(
     fixture: &Fixture,
     echo: &std::path::Path,
@@ -369,23 +369,65 @@ fn a_nested_exec_fan_out_takes_slots_past_the_first_child() {
     finish_exec(parent);
 }
 
+/// An exec that ran out of its wait holds no slot of its own, so it covers
+/// no child either: a command started inside it asks for one.
+#[test]
+fn an_exec_without_a_command_slot_covers_no_child() {
+    let fixture = Fixture::new("basic");
+    fixture.configure("[pool]\nslots = 1\n");
+    let echo = fixture.echo_args();
+    let holder = start_exec(&fixture, &echo, "holder", &[]);
+    fixture.wait_for_status("the holder's command slot", |status| {
+        runs(status).len() == 1 && runs(status)[0]["slots"] == 1
+    });
+    let parent = start_exec(&fixture, &echo, "parent", &[]);
+    // It starts once its wait has run out.
+    wait_for_start(&fixture, "parent");
+    let status = fixture.status();
+    let id = runs(&status)
+        .iter()
+        .find(|run| run["slots"] == 0)
+        .and_then(|run| run["id"].as_str().map(str::to_owned))
+        .expect("the parent's id");
+
+    let inside = [("HELI_RUN", id.as_str()), ("HELI_DEPTH", "1")];
+    let child = start_exec(&fixture, &echo, "child", &inside);
+    fixture.wait_for_status("the child to wait for a slot of its own", |status| {
+        runs(status).len() == 3 && runs(status).iter().any(|run| run["phase"] == "waiting")
+    });
+    finish_exec(holder);
+    wait_for_start(&fixture, "child");
+    finish_exec(child);
+    finish_exec(parent);
+}
+
 /// `HELI_COMMAND_SLOT=0` runs an exec without a command slot, and without
-/// waiting for one: for a command that only waits or watches.
+/// waiting for one while another holds the only slot: for a command that
+/// only waits or watches.
 #[test]
 fn an_exec_can_decline_its_command_slot() {
     let fixture = Fixture::new("basic");
     fixture.configure("[pool]\nslots = 1\n");
     let echo = fixture.echo_args();
-    let idle = start_exec(&fixture, &echo, "idle", &[("HELI_COMMAND_SLOT", "0")]);
+    let holder = start_exec(&fixture, &echo, "holder", &[]);
+    fixture.wait_for_status("the holder's command slot", |status| {
+        runs(status).len() == 1 && runs(status)[0]["slots"] == 1
+    });
+    let started = Instant::now();
+    let (idle, gate) = start_exec(&fixture, &echo, "idle", &[("HELI_COMMAND_SLOT", "0")]);
     wait_for_start(&fixture, "idle");
-    let status = fixture.status();
-    assert_eq!(runs(&status)[0]["slots"], 0, "{status}");
-    assert_eq!(
-        status["pool"]["free"].as_u64(),
-        Some(0),
-        "its spare token: {status}"
+    // Well under the wait for a command slot (5 s).
+    assert!(
+        started.elapsed() < Duration::from_secs(4),
+        "it waited for a slot: {:?}",
+        started.elapsed()
     );
-    finish_exec(idle);
+    std::fs::write(gate, "").expect("release the exec");
+    let output = idle.wait_with_output().expect("wait for the exec");
+    assert_success(&output, "an exec that declined its slot");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!stderr.contains("running without one"), "{stderr}");
+    finish_exec(holder);
 }
 
 /// Waits until the exec `name` of [`start_exec`] has started its command.

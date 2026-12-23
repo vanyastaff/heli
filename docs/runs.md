@@ -25,8 +25,9 @@ one such child at a time, since it mostly waits for it, so a fan-out of
 parallel execs takes a slot for each child past the first. While it waits for
 its slot, `status` shows the exec in the phase `waiting`, and
 `cargo heli cancel` ends it there: its command never starts. If no slot
-becomes free within 5 s, the command still runs, without one, and says so; a
-visible wait and its outcome are also recorded as a `command-slot` event.
+becomes free within 5 s, the command still runs, without one, and says so
+(having no slot, it covers no child either); a visible wait and its outcome
+are also recorded as a `command-slot` event.
 
 The slot is held for the whole process, however little CPU it uses. For a
 command that only waits or watches (`gh run watch`, a sleep-and-poll script,

@@ -391,7 +391,8 @@ impl Broker {
     /// Takes the one command slot of an explicit exec, waiting at most
     /// `within`, or until `cancelled`. The daemon holds it until
     /// [`Broker::close`], because an arbitrary program cannot take a
-    /// jobserver token for itself.
+    /// jobserver token for itself. A run whose wait ends without one covers
+    /// no run started inside it ([`Broker::cover`]).
     pub fn take_command_slot(
         self: &Arc<Self>,
         id: RunId,
@@ -412,7 +413,9 @@ impl Broker {
                 return true;
             }
             if Instant::now() >= deadline || cancelled() {
+                // Without a slot of its own it has none to lend a child.
                 run.command = CommandSlot::No;
+                run.covers = false;
                 return false;
             }
             state = self.wait_until(state, deadline);
@@ -544,10 +547,9 @@ impl Broker {
     }
 
     /// Slots the broker has taken out of the host pool and not yet given
-    /// back: those lent to run pools, and the command and test slots held for
-    /// runs. The
-    /// host pool's top-up target leaves them out (docs/host-pool.md, "Bounded
-    /// top-up").
+    /// back: those lent to run pools, and the command and test slots held
+    /// for runs. The host pool's top-up target leaves them out
+    /// (docs/host-pool.md, "Bounded top-up").
     pub fn lent(&self) -> u32 {
         self.lent.load(Ordering::SeqCst)
     }
@@ -961,8 +963,9 @@ impl Run {
     }
 
     /// Gives the run a slot taken from the host pool: its command slot or a
-    /// test slot when it waits for one, else a slot in its pool, with how long it waited for
-    /// it. `None` when it could not, and the slot is still the caller's.
+    /// test slot when it waits for one, else a slot in its pool, with how
+    /// long it waited for it. `None` when it could not, and the slot is still
+    /// the caller's.
     fn lend(&mut self, now: Instant) -> Option<Option<Duration>> {
         if self.command == CommandSlot::Wanted {
             self.command = CommandSlot::Held;
