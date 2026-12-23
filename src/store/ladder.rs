@@ -6,8 +6,10 @@
 //! directory together take more than B), heli evicts until they take at
 //! most 85 % of B. Under the floor (a volume holding a store or a
 //! registered `target/` directory has less than F free, counting what its
-//! trash still holds as free), it evicts on that volume until 115 % of F is
-//! free: stopping at F, the next build takes it under again. Without a budget or a floor, nothing is evicted.
+//! trash still holds as free), it evicts on that volume until F is free, and
+//! then 15 % of F more, the margin: stopping at F, the next build takes it
+//! under again. The margin never takes a live workspace's directory whole.
+//! Without a budget or a floor, nothing is evicted.
 //!
 //! **What, in this order** (a tier's ages are configurable, `[store]`):
 //!
@@ -61,9 +63,9 @@
 //! spent, [`urgent`] takes, on that volume only, what no live workspace
 //! will miss (scratch copies, build directories of no known workspace, and
 //! orphans whatever `orphan_hours`), longest unused first; then the live
-//! directories' units, `incremental/` and tool caches; and last the live
-//! directories whole, longest idle first. Such a victim serves the floor,
-//! never the budget ([`Victim::floor`], #134).
+//! directories' units, `incremental/` and tool caches; and last, up to F
+//! and not the margin, the live directories whole, longest idle first. Such
+//! a victim serves the floor, never the budget ([`Victim::floor`], #134).
 //!
 //! **Ages.** A unit is untouched since its newest file was written (a
 //! directory without files: since it was). A directory is idle since its
@@ -636,7 +638,12 @@ pub struct Goals {
     /// rungs and the other directories' do, and the floors are served as
     /// ever (#122).
     pub budget_unmet: bool,
+    /// Each volume under its floor, and how far under it is.
     pub floors: Vec<(PathBuf, u64)>,
+    /// What to free on such a volume past its floor ([`Policy::margin`]).
+    /// Only [`plan`] looks for it, and takes no live directory whole for it;
+    /// short of it alone, a goal is not unmet.
+    pub margin: u64,
 }
 
 impl Goals {
@@ -649,12 +656,19 @@ impl Goals {
 /// are met: each frees what it holds beyond the victims inside it taken
 /// before, and is taken only if it serves a goal not yet met (for an
 /// unmet budget, a live directory whole does not; one chosen under the
-/// floor serves its floor only). What the victims do not free is left in
-/// `goals`.
+/// floor serves its floor only). A volume under its floor is then freed by
+/// [`Goals::margin`] more, but not by a live directory whole. What the
+/// victims do not free of the goals is left in `goals`.
 pub fn plan(candidates: Vec<Victim>, dirs: &[Surveyed], goals: &mut Goals) -> Vec<Victim> {
     let mut planned: Vec<Victim> = Vec::new();
+    // What is still to free past each floor of `goals`, in their order.
+    let mut past: Vec<u64> = goals
+        .floors
+        .iter()
+        .map(|(_, need)| if *need > 0 { goals.margin } else { 0 })
+        .collect();
     for mut victim in candidates {
-        if !goals.any() {
+        if !goals.any() && past.iter().all(|past| *past == 0) {
             break;
         }
         if planned
@@ -675,17 +689,20 @@ pub fn plan(candidates: Vec<Victim>, dirs: &[Surveyed], goals: &mut Goals) -> Ve
         let volume = dirs[victim.dir].volume.as_deref();
         let floor = goals
             .floors
-            .iter_mut()
-            .find(|(root, need)| *need > 0 && Some(root.as_path()) == volume);
-        let serves_floor = floor.is_some();
-        let kept_whole = goals.budget_unmet
-            && victim.tier == Tier::BuildDir
-            && dirs[victim.dir].state == State::Live;
+            .iter()
+            .position(|(root, _)| Some(root.as_path()) == volume);
+        let live_whole = victim.tier == Tier::BuildDir && dirs[victim.dir].state == State::Live;
+        let serves_floor =
+            floor.is_some_and(|at| goals.floors[at].1 > 0 || (past[at] > 0 && !live_whole));
+        let kept_whole = goals.budget_unmet && live_whole;
         let serves_budget = goals.budget > 0 && !kept_whole && !victim.floor;
         if !serves_budget && !serves_floor {
             continue;
         }
-        if let Some((_, need)) = floor {
+        // Whatever it was taken for, it frees its volume.
+        if let Some(at) = floor {
+            let need = &mut goals.floors[at].1;
+            past[at] = past[at].saturating_sub(victim.bytes.saturating_sub(*need));
             *need = need.saturating_sub(victim.bytes);
         }
         goals.budget = goals.budget.saturating_sub(victim.bytes);

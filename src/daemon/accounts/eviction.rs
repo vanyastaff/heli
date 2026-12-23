@@ -314,3 +314,41 @@ fn summary(pass: &evict::Pass) -> String {
     }
     parts.join("; ")
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::StoreConfig;
+
+    /// The summary says how far a volume is under its floor, not how much a
+    /// pass would like to free there.
+    #[test]
+    fn the_summary_says_how_far_a_volume_is_under_its_floor() {
+        let policy = ladder::Policy::of(&StoreConfig {
+            floor_mb: Some(51_200),
+            ..StoreConfig::default()
+        });
+        let volumes = vec![evict::Volume {
+            root: PathBuf::from("d"),
+            free: Some(50_176 << 20),
+            pending: 0,
+        }];
+        let pass = evict::Pass {
+            runtime_busy: false,
+            policy,
+            dirs: Vec::new(),
+            used: 0,
+            busy_dirs: 0,
+            busy_bytes: 0,
+            goals: evict::goals(&policy, 0, 0, &volumes),
+            left: ladder::Goals::default(),
+            volumes,
+            victims: Vec::new(),
+            skipped: Vec::new(),
+        };
+        assert_eq!(
+            summary(&pass),
+            "d under its floor by 1.0 GiB; 0 busy directories hold 0 B; nothing evicted"
+        );
+    }
+}

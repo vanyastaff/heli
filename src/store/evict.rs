@@ -189,7 +189,6 @@ pub fn plan(
         );
     }
     let mut left = goals;
-    let margin = policy.floor.map_or(0, Policy::margin);
     pass.victims = match scope {
         Scope::Ladder => ladder::plan(candidates, &pass.dirs, &mut left),
         Scope::Superseded => {
@@ -204,11 +203,6 @@ pub fn plan(
             candidates
         }
     };
-    // A volume the victims bring up to its floor is not left under it, even
-    // short of the margin.
-    for (_, need) in &mut left.floors {
-        *need = need.saturating_sub(margin);
-    }
     pass.left = left;
     pass
 }
@@ -304,7 +298,7 @@ fn volumes(
 /// ones among them `busy`, and the volumes are as `volumes` say. The
 /// budget cannot be met when the busy directories alone hold more than
 /// its target.
-fn goals(policy: &Policy, used: u64, busy: u64, volumes: &[Volume]) -> Goals {
+pub(crate) fn goals(policy: &Policy, used: u64, busy: u64, volumes: &[Volume]) -> Goals {
     let (budget, budget_unmet) = match policy.budget {
         Some(budget) if used > budget => {
             (used - Policy::target(budget), busy > Policy::target(budget))
@@ -317,8 +311,7 @@ fn goals(policy: &Policy, used: u64, busy: u64, volumes: &[Volume]) -> Goals {
             .iter()
             .filter_map(|volume| {
                 let free = volume.free?.saturating_add(volume.pending);
-                let clear = floor.saturating_add(Policy::margin(floor));
-                (free < floor).then(|| (volume.root.clone(), clear - free))
+                (free < floor).then(|| (volume.root.clone(), floor - free))
             })
             .collect(),
     };
@@ -326,6 +319,7 @@ fn goals(policy: &Policy, used: u64, busy: u64, volumes: &[Volume]) -> Goals {
         budget,
         budget_unmet,
         floors,
+        margin: policy.floor.map_or(0, Policy::margin),
     }
 }
 
@@ -581,6 +575,7 @@ fn still_orphan(dir: &Dir, state: State) -> bool {
 mod tests {
     use super::*;
     use crate::config::StoreConfig;
+    use crate::store::Dir;
 
     /// Eviction that stops at the floor leaves the volume where the next
     /// build takes it under again, and placement moves it away again.
@@ -598,8 +593,79 @@ mod tests {
             }]
         };
         let under = goals(&policy, 0, 0, &volume(90));
-        assert_eq!(under.floors, [(PathBuf::from("d"), 25 << 20)]);
+        assert_eq!(under.floors, [(PathBuf::from("d"), 10 << 20)]);
+        assert_eq!(under.margin, 15 << 20);
         // It starts only under the floor itself.
         assert!(goals(&policy, 0, 0, &volume(100)).floors.is_empty());
+    }
+
+    /// What a pass under a floor of 100 MiB takes of `victims` (tier and
+    /// MiB, in order) with 90 MiB free, and what it leaves unmet.
+    fn under_the_floor(victims: &[(Tier, u64)]) -> (Vec<u64>, Goals) {
+        let policy = Policy::of(&StoreConfig {
+            floor_mb: Some(100),
+            ..StoreConfig::default()
+        });
+        let volumes = [Volume {
+            root: PathBuf::from("d"),
+            free: Some(90 << 20),
+            pending: 0,
+        }];
+        let dirs = [Surveyed {
+            dir: Dir {
+                kind: Kind::Build,
+                path: PathBuf::from("d/build"),
+                store: None,
+                workspace: None,
+                owner: None,
+                separation: None,
+            },
+            state: State::Live,
+            measure: ladder::Measure::default(),
+            last_use: 0,
+            orphaned_since: None,
+            volume: Some(PathBuf::from("d")),
+        }];
+        let candidates = victims
+            .iter()
+            .enumerate()
+            .map(|(index, &(tier, mb))| Victim {
+                tier,
+                path: PathBuf::from(format!("d/build/{index}")),
+                dir: 0,
+                bytes: mb << 20,
+                age: 0,
+                reason: String::new(),
+                floor: false,
+            })
+            .collect();
+        let mut left = goals(&policy, 0, 0, &volumes);
+        let taken = ladder::plan(candidates, &dirs, &mut left);
+        (
+            taken.iter().map(|victim| victim.bytes >> 20).collect(),
+            left,
+        )
+    }
+
+    /// The floor is met at the floor: what is short of the margin only is
+    /// not left unmet.
+    #[test]
+    fn a_volume_back_at_its_floor_is_not_left_under_it() {
+        let (taken, left) = under_the_floor(&[(Tier::Unit, 12)]);
+        assert_eq!(taken, [12]);
+        assert!(left.floors.iter().all(|(_, need)| *need == 0), "{left:?}");
+    }
+
+    /// The margin is worth old units, not a live workspace's directory.
+    #[test]
+    fn the_margin_takes_no_live_directory_whole() {
+        let (taken, _) =
+            under_the_floor(&[(Tier::Unit, 8), (Tier::BuildDir, 5), (Tier::BuildDir, 6)]);
+        assert_eq!(taken, [8, 5]);
+        // What else there is still builds the margin, once the floor is met.
+        let (taken, _) = under_the_floor(&[(Tier::Unit, 11), (Tier::Unit, 3), (Tier::Unit, 7)]);
+        assert_eq!(taken, [11, 3, 7]);
+        let (taken, _) = under_the_floor(&[(Tier::Unit, 25), (Tier::Unit, 3)]);
+        assert_eq!(taken, [25]);
     }
 }
