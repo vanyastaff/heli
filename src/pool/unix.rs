@@ -45,7 +45,7 @@ use std::time::{Duration, Instant};
 use rustix::fs::OFlags;
 use rustix::io::Errno;
 
-use super::{Opened, check_name};
+use super::{Holders, Opened, check_name};
 
 /// The byte of a free slot, as cargo's jobserver writes it.
 const TOKEN: u8 = b'|';
@@ -222,10 +222,15 @@ impl Jobserver {
         let _ = fs::remove_file(&self.path);
     }
 
-    /// Whether a process other than this one has the FIFO open: one of the
-    /// user's processes has a descriptor of it under `/proc/<pid>/fd`.
+    /// Who has the FIFO open besides this process: the user's processes with
+    /// a descriptor of it under `/proc/<pid>/fd`, those of `known` apart.
     #[cfg(target_os = "linux")]
-    pub fn held_by_others(&self, _ignored_handles: u32) -> io::Result<bool> {
+    pub fn holders(&self, known: &dyn Fn() -> Vec<u32>) -> io::Result<Holders> {
+        let known = known();
+        let mut holders = Holders {
+            others: 0,
+            excluded: 0,
+        };
         let fifo = self.fifo.metadata()?;
         let me = std::process::id();
         let user = rustix::process::geteuid().as_raw();
@@ -244,22 +249,24 @@ impl Jobserver {
             let Ok(descriptors) = fs::read_dir(process.path().join("fd")) else {
                 continue;
             };
-            for descriptor in descriptors.flatten() {
-                if fs::metadata(descriptor.path())
+            let holds = descriptors.flatten().any(|descriptor| {
+                fs::metadata(descriptor.path())
                     .is_ok_and(|file| file.dev() == fifo.dev() && file.ino() == fifo.ino())
-                {
-                    return Ok(true);
-                }
+            });
+            if holds && known.contains(&pid) {
+                holders.excluded += 1;
+            } else if holds {
+                holders.others += 1;
             }
         }
-        Ok(false)
+        Ok(holders)
     }
 
-    /// Whether a process other than this one has the FIFO open: one of the
-    /// processes this user may inspect has a descriptor of it
-    /// (`proc_pidinfo`, `proc_pidfdinfo`).
+    /// Who has the FIFO open besides this process: the processes this user
+    /// may inspect with a descriptor of it (`proc_pidinfo`,
+    /// `proc_pidfdinfo`), those of `known` apart.
     #[cfg(target_os = "macos")]
-    pub fn held_by_others(&self, _ignored_handles: u32) -> io::Result<bool> {
+    pub fn holders(&self, known: &dyn Fn() -> Vec<u32>) -> io::Result<Holders> {
         use std::ffi::c_int;
 
         /// `struct proc_fileinfo` (sys/proc_info.h).
@@ -282,6 +289,11 @@ impl Jobserver {
 
         let fifo = self.fifo.metadata()?;
         let me = std::process::id();
+        let known = known();
+        let mut holders = Holders {
+            others: 0,
+            excluded: 0,
+        };
         for pid in crate::processes::pids()? {
             if u32::try_from(pid).is_ok_and(|pid| pid == me) {
                 continue;
@@ -345,17 +357,21 @@ impl Jobserver {
                     && info.vnode.vi_stat.vst_dev == fifo.dev() as u32
                     && info.vnode.vi_stat.vst_ino == fifo.ino()
                 {
-                    return Ok(true);
+                    if u32::try_from(pid).is_ok_and(|pid| known.contains(&pid)) {
+                        holders.excluded += 1;
+                    } else {
+                        holders.others += 1;
+                    }
+                    break;
                 }
             }
         }
-        Ok(false)
+        Ok(holders)
     }
 
-    /// Whether a process other than this one has the FIFO open: not known
-    /// here.
+    /// Who has the FIFO open besides this process: not known here.
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-    pub fn held_by_others(&self, _ignored_handles: u32) -> io::Result<bool> {
+    pub fn holders(&self, _known: &dyn Fn() -> Vec<u32>) -> io::Result<Holders> {
         Err(io::Error::new(
             io::ErrorKind::Unsupported,
             "cannot tell who holds a FIFO here",

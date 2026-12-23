@@ -308,7 +308,7 @@ pub struct Seam {
     /// `crate::daemon::detached::DEMOTE_AFTER`.
     pub detached_demote_ms: Option<u64>,
     /// How long a run goes without a client before it is cancelled while
-    /// another run waits for a slot, in milliseconds; `None`:
+    /// the pool is contended (`Broker::contended`), in milliseconds; `None`:
     /// `crate::daemon::detached::CANCEL_AFTER`.
     pub detached_cancel_ms: Option<u64>,
 }

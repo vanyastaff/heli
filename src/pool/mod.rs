@@ -30,7 +30,7 @@
 //! top-up raises them to it once nobody can still give a slot back
 //! ([`Pool::top_up`]), a drain lowers them to it at any time
 //! ([`Pool::drain`]). Whether another process holds the pool open is
-//! [`Pool::held_by_others`].
+//! [`Pool::holders`].
 //!
 //! The counts are snapshots: other processes take and return slots at any
 //! moment.
@@ -216,6 +216,17 @@ impl Pool {
         Ok(returned)
     }
 
+    /// The free slots missing from the [`target`], `lent` telling the slots
+    /// heli has taken for its runs: those something else holds, or lost. Read
+    /// with the loans under the pool's lock, so a slot on its way is neither
+    /// counted twice nor missed.
+    pub fn unaccounted(&self, lent: impl Fn() -> u32) -> u32 {
+        let withheld = self.withheld();
+        let target = target(self.jobserver.slots(), *withheld, lent());
+        // A count that cannot be read shows nothing missing.
+        target.saturating_sub(self.jobserver.free().unwrap_or(target))
+    }
+
     /// Raises the free slots to the [`target`], `lent` telling the slots
     /// lent to run pools; `None` when they are not below it, or when the
     /// pool is not `quiet` once they are counted. Only safe when no process
@@ -269,14 +280,25 @@ impl Pool {
         self.jobserver.disown()
     }
 
-    /// Whether a process other than this one (and `ignored_handles` known
-    /// outer `cargo.exe heli` wrapper processes on Windows) may hold the pool
-    /// open, and so may hold slots it will give back. Where it cannot be
-    /// known, it may.
-    pub fn held_by_others(&self, ignored_handles: u32) -> bool {
-        self.jobserver
-            .held_by_others(ignored_handles)
-            .unwrap_or(true)
+    /// Who besides this process holds the pool open, and so may hold slots
+    /// it will give back; `known` tells the PIDs of the processes heli knows
+    /// to hold it for no slot of their own ([`Holders::excluded`]).
+    pub fn holders(&self, known: impl Fn() -> Vec<u32>) -> io::Result<Holders> {
+        self.jobserver.holders(&known)
+    }
+
+    /// Whether `makeflags`, a `CARGO_MAKEFLAGS` value, points at this pool.
+    /// Cargo rewrites the value it was given for the programs it runs (it
+    /// adds `--jobserver-fds=` beside `--jobserver-auth=`), so the pool it
+    /// names is compared, not the text.
+    pub fn is_named_by(&self, makeflags: &OsStr) -> bool {
+        makeflags.to_str().is_some_and(|flags| {
+            flags
+                .split_ascii_whitespace()
+                .filter_map(|flag| flag.strip_prefix("--jobserver-auth="))
+                .next_back()
+                == Some(self.jobserver.auth())
+        })
     }
 
     fn withheld(&self) -> MutexGuard<'_, u32> {
@@ -297,6 +319,18 @@ impl Pool {
 /// and not counted.
 pub fn target(slots: u32, withheld: u32, lent: u32) -> u32 {
     slots.saturating_sub(withheld).saturating_sub(lent)
+}
+
+/// The processes besides the daemon that hold the pool open
+/// ([`Pool::holders`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Holders {
+    /// Those that may hold a slot they will give back.
+    pub others: u32,
+    /// Those heli knows to hold the pool for no slot of their own: the outer
+    /// `cargo.exe` of a `cargo heli` client, and on every platform the
+    /// guardians of execs whose command slot the daemon counts itself.
+    pub excluded: u32,
 }
 
 /// Slots given to the pool or taken out of it, to meet its target.
@@ -382,18 +416,6 @@ pub fn cargo_wrapper_pid(client_pid: u32) -> Option<u32> {
 #[cfg(not(windows))]
 pub fn cargo_wrapper_pid(_client_pid: u32) -> Option<u32> {
     None
-}
-
-/// Whether process `pid` is still running (used on Windows to count live
-/// `cargo.exe heli` wrapper handles).
-#[cfg(windows)]
-pub fn is_process_alive(pid: u32) -> bool {
-    platform::is_process_alive(pid)
-}
-
-#[cfg(not(windows))]
-pub fn is_process_alive(_pid: u32) -> bool {
-    false
 }
 
 /// Whether `name` can travel in `CARGO_MAKEFLAGS`: the jobserver protocol

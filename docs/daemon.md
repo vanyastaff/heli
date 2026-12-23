@@ -101,8 +101,8 @@ over instead, from its main thread:
 
 1. it stops listening, writes its record in `retiring/` in the state
    directory (`retiring-<session>/` on Windows: `<pid>.json`, its version,
-   since when, and its runs in flight as `status` shows them, rewritten as
-   they end), releases the pool's lock on Unix (a semaphore has none) and
+   since when, its runs in flight as `status` shows them, and the host-pool
+   slots it has taken for them, rewritten as they change), releases the pool's lock on Unix (a semaphore has none) and
    the state directory's lock, so the next client starts a new daemon at
    once, which adopts the pool;
 2. it stops governing the pool (it returns the slots it withheld; top-up
@@ -121,11 +121,23 @@ daemon's `status` lists the retiring daemons and their runs (`retiring`;
 with no daemon at all, the client reads the records itself), `log` reads
 their records from disk, and `cancel` of one of their runs leaves a
 `<pid>.cancel-<run>` request that the retiring daemon acts on within
-200 ms. On Windows the retiring daemon's clients keep their instances of
+200 ms. With no new daemon, `cancel` leaves that request itself, and
+`stop --now` cancels the retiring daemons' runs along with the daemon's,
+naming them when it asks (`stop` without `--now` says whose runs go on). On Windows the retiring daemon's clients keep their instances of
 the pipe, so the pipe stays, with every instance taken: a client that
 finds it busy and a retiring daemon alive starts the new daemon as when
 there is no pipe, and the new daemon creates its instances of that pipe
 instead of a first one, only while a retiring daemon lives.
+
+The worktree lock ([runs](runs.md), "Worktree lock") holds across the
+two: the retiring record lists each run's worktree, class and, for a keyed
+run, a digest of the source state it was admitted with, and a run of the
+new daemon waits for those in its worktree that conflict with it, saying
+so on stderr and in `status` (`waiting_for`). It looks again every 200 ms.
+The new daemon's log retention skips the records of the runs that record
+lists, and the retiring daemon prunes none.
+A retiring daemon that cannot write its record holds nothing for the new
+one, and says so in its log.
 
 Each broker counts only its own runs, and sees the other's as bare cargo,
 so shares are approximate until the old runs end. A client of the same

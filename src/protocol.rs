@@ -152,6 +152,10 @@ pub struct LogRequest {
     pub select: Select,
 }
 
+/// The [`RunRequest::profile`] of an explicit `cargo heli exec`: it takes a
+/// command slot (docs/runs.md).
+pub const EXEC_PROFILE: &str = "exec";
+
 /// A command to execute as the client would have: in its working directory,
 /// with exactly its environment.
 #[derive(Debug, Serialize, Deserialize)]

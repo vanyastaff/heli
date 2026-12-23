@@ -83,6 +83,8 @@
 //! evicted anything (docs/build-store.md#eviction): when, and each victim's
 //! `path`, `tier` and `bytes`; `null` before the first.
 
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 
 use crate::class::Class;
@@ -137,6 +139,10 @@ pub struct Status {
     /// an older daemon.
     #[serde(default)]
     pub retiring: Vec<Retiring>,
+    /// Why slots missing from the host pool have not been topped up yet;
+    /// absent while none are, or from an older daemon.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub top_up_blocked: Option<TopUpBlocked>,
     /// Host-pool slots in use outside this daemon's broker (held by bare
     /// cargo, an external jobserver client, or leaked by a killed process);
     /// absent when 0 or from an older daemon.
@@ -154,6 +160,35 @@ pub struct Retiring {
     pub since: u64,
     /// Its runs in flight, as it last wrote them.
     pub runs: Vec<Run>,
+    /// The host-pool slots it has taken for them, free in their pools or
+    /// used; `None` when they cannot be counted (one of its runs draws from
+    /// the host pool itself, or it is older than this count).
+    #[serde(default)]
+    pub held_slots: Option<u32>,
+    /// The source state each keyed run in flight was admitted with, by run
+    /// id: for the worktree lock of the daemon that took over. Only in the
+    /// retiring record; `status` leaves it out.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub sources: BTreeMap<String, String>,
+}
+
+/// Slots missing from the host pool that the daemon cannot give back yet,
+/// since something may still return them ([host pool], "Bounded top-up").
+///
+/// [host pool]: https://github.com/vanyastaff/heli/blob/main/docs/host-pool.md
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct TopUpBlocked {
+    /// Since when, in seconds since 1970.
+    pub since: u64,
+    /// How many slots are missing.
+    pub slots: u32,
+    /// The other processes holding the pool open; `None` when that cannot be
+    /// known.
+    pub holders: Option<u32>,
+    /// The holders heli knows to hold no slot, which it does not wait for.
+    pub excluded: u32,
+    /// A heli run draws directly from the host pool.
+    pub direct_runs: bool,
 }
 
 /// A budget the daemon's eviction passes cannot meet
@@ -502,6 +537,9 @@ fn known_class<'de, D: serde::Deserializer<'de>>(
 pub enum Phase {
     /// Executing, as one phase (no build and test phases of its own).
     Running,
+    /// An explicit exec waiting for its command slot; its command has not
+    /// started.
+    Waiting,
     /// A test run building its tests.
     Building,
     /// A test run waiting for its test slots, then running its tests.
@@ -518,6 +556,7 @@ impl Phase {
     pub fn name(self) -> &'static str {
         match self {
             Self::Running => "running",
+            Self::Waiting => "waiting",
             Self::Building => "building",
             Self::Testing => "testing",
             Self::Done => "done",
@@ -540,6 +579,7 @@ impl Status {
             unmet_budget: None,
             saturation: None,
             retiring: Vec::new(),
+            top_up_blocked: None,
             external_slots: None,
         }
     }
@@ -600,6 +640,19 @@ impl Status {
                     .as_ref()
                     .map(Saturation::text)
                     .unwrap_or_default()
+            ));
+        }
+        if let Some(blocked) = &self.top_up_blocked {
+            let by = match (blocked.direct_runs, blocked.holders) {
+                (true, _) => "a heli run draws from the pool directly".to_owned(),
+                (false, Some(holders)) => format!("other processes holding it: {holders}"),
+                (false, None) => "who holds the pool cannot be known".to_owned(),
+            };
+            text.push_str(&format!(
+                "        slots missing for {}s: {}; {by} ({} of heli's own excluded)\n",
+                age(blocked.since),
+                blocked.slots,
+                blocked.excluded
             ));
         }
         if let Some(memory) = &self.memory {

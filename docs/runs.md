@@ -19,11 +19,23 @@ else, for example a project's own task runner.
 An explicit `cargo heli exec` also holds one **command slot** for the whole
 process, whether or not the program understands the jobserver protocol. This
 accounts for arbitrary heavy commands such as `pnpm exec tsc` and
-`golangci-lint`, not only their Cargo children. A nested explicit exec asks
-for no second slot: its ancestor already accounts for independent progress.
-If no slot becomes free within 5 s, the command still runs, without one, and
-says so; a visible wait and its outcome are also recorded as a `command-slot`
-event. While a slot is held, the runtime guardian also keeps the host pool
+`golangci-lint`, not only their Cargo children. An exec started inside
+another run asks for no slot while that run's progress covers it: a run covers
+one such child at a time, since it mostly waits for it, so a fan-out of
+parallel execs takes a slot for each child past the first. While it waits for
+its slot, `status` shows the exec in the phase `waiting`, and
+`cargo heli cancel` ends it there: its command never starts. If no slot
+becomes free within 5 s, the command still runs, without one, and says so
+(having no slot, it covers no child either); a visible wait and its outcome
+are also recorded as a `command-slot` event.
+
+The slot is held for the whole process, however little CPU it uses. For a
+command that only waits or watches (`gh run watch`, a sleep-and-poll script,
+an idle server), set `HELI_COMMAND_SLOT=0`: that exec takes no slot and waits
+for none, and covers no child, so work it starts is accounted as usual. The
+variable is not passed on to what it starts.
+
+While a slot is held, the runtime guardian also keeps the host pool
 open until the actual command exits. A daemon crash therefore cannot make a
 replacement daemon recreate the pool or top up the surviving command's slot
 as free. Direct fallback without a daemon remains unscheduled, as for any run.
@@ -278,8 +290,11 @@ configuration and changes nothing. The `--json` document has `schema` 1,
      weighed `background` ([host pool](host-pool.md), "Priorities") until
      one attaches again (`rerun`, or the same command: Attach), which
      restores its own priority: runs somebody waits for take its slots
-     first. After ten minutes without a client, while another run waits for
-     a slot, it is cancelled: its record ends with `cargo-heli: r17:
+     first. After ten minutes without a client, while a run somebody
+     follows waits for a slot and the pool has been saturated for five
+     seconds or more ([host pool](host-pool.md), "Saturation"), it is
+     cancelled (a run pool that is empty for a moment while the host has
+     free slots is no reason): its record ends with `cargo-heli: r17:
      cancelled: no client followed it for 600 s while 3 runs waited for
      slots`, `status` lists it as `cancelled (no client)` (`exit.detached`),
      and the daemon's log says so, as it says when a run is demoted and
@@ -375,6 +390,9 @@ the rule "one writing agent per worktree" stays.
   `.git`, else the working directory. Worktrees are compared by canonical
   path, so another spelling of the same directory (on Windows, another case)
   is the same worktree.
+- **Handover.** The lock holds across a handover ([daemon](daemon.md),
+  "Handover"): a run of the new daemon waits for the conflicting runs the
+  retiring one still serves in its worktree.
 - **Order.** Runs take their turns in the order the daemon admitted them: a
   run waits for the runs admitted before it in the same worktree that
   conflict with it. Two runs conflict when either is exclusive, or when
@@ -401,7 +419,8 @@ the rule "one writing agent per worktree" stays.
 These are the only waits; nothing else makes a heli run wait for another run.
 
 1. **Command slots:** an explicit exec waits up to 5 s for its one slot,
-   after which it proceeds without one. A nested exec does not wait for one.
+   after which it proceeds without one, or until it is cancelled, and then it
+   does not start. An exec its parent run covers does not wait for one.
 2. **Test slots:** up to 5 s before the test phase, after which it proceeds
    with one thread.
 3. **The worktree lock:** a mutate run waits for heli runs using the same
@@ -498,8 +517,8 @@ cargo heli recycle                                 (internal: the post-checkout 
     when `log` has no record of the run or cannot read it. For `rerun`, the
     rerun's own code; 1 when there is nothing to rerun ("Reruns" below).
   - For `cancel`: 0 once the run's processes are gone; 1 when the run is
-    not in flight (it ended, or never was), when no daemon runs (`cancel`
-    starts none), or when the daemon cannot cancel it (too old: it is asked
+    not in flight (it ended, or never was), when no daemon runs and no
+    retiring one has the run (`cancel` starts none), or when the daemon cannot cancel it (too old: it is asked
     to retire); 2 for a run id that is not one. The client of a cancelled
     run exits as its process did: on Windows 1, on Unix of SIGTERM (or
     SIGKILL).
@@ -768,7 +787,8 @@ that passed with nothing to say reads as what it did, not as nothing
   `log` prints as they are). heli keeps the last 200 run logs or 2 GB,
   whichever limit is hit first: when a run starts, the oldest records
   (lowest run number) are deleted first. The record of a run in flight is
-  never deleted.
+  never deleted, also one of a retiring daemon's ([daemon](daemon.md),
+  "Handover").
 
 **Reruns** (#91). `cargo heli rerun <run>` runs a recorded run again: the
 command line of its start event, from its working directory, with the
