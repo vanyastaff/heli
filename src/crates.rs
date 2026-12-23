@@ -269,11 +269,13 @@ impl Members {
     }
 
     /// Why what this run compiles of the workspace is not to be published
-    /// under the state of its sources; `None` when it is.
+    /// under the state of its sources; `None` when it is. One of
+    /// [`UNPUBLISHABLE`], which are what editing a worktree does, not
+    /// something to fix.
     pub(crate) fn unpublishable(&self) -> Option<&'static str> {
         match &self.stamp {
-            None => Some("the worktree had uncommitted changes when the run was keyed"),
-            Some(stamp) if !stamp.holds() => Some("the sources changed since the run was keyed"),
+            None => Some(UNPUBLISHABLE[0]),
+            Some(stamp) if !stamp.holds() => Some(UNPUBLISHABLE[1]),
             Some(_) => None,
         }
     }
@@ -1778,6 +1780,14 @@ pub(crate) fn variants(crates: &Path, index: &Path) -> Vec<PathBuf> {
         .collect()
 }
 
+/// Why workspace runs are not published while their worktree is being
+/// edited ([`Members::unpublishable`]): expected, so `doctor` does not note
+/// them.
+pub(crate) const UNPUBLISHABLE: [&str; 2] = [
+    "the worktree had uncommitted changes when the run was keyed",
+    "the sources changed since the run was keyed",
+];
+
 /// Adds a line to the [`LOG`] in `crates`: what was done with the crate or
 /// build script of the package `name`, and why. A line that cannot be
 /// written is lost.
@@ -1828,8 +1838,10 @@ pub(crate) fn lock_key(crates: &Path, key: &str) -> std::io::Result<File> {
 /// what it checked, whatever is published meanwhile. So compilations of one
 /// key that read different things, which have different records, are
 /// entries side by side. Where the entry of this record is there already,
-/// it stays, unless `sound` says its files are not whole: that one is moved
-/// aside and this one takes its place.
+/// it stays, unless its record differs from `record` (its name is that of
+/// `record`, so a damaged one, which no hit can read) or `sound` says its
+/// files are not whole: that one is moved aside and this one takes its
+/// place.
 pub(crate) fn publish_variant(
     crates: &Path,
     index: &Path,
@@ -1847,7 +1859,8 @@ pub(crate) fn publish_variant(
         fs::create_dir_all(parent)?;
     }
     if fs::rename(staging, &entry).is_err() {
-        if sound(&entry) {
+        let recorded = fs::read(entry.join("meta.json")).is_ok_and(|kept| kept == record);
+        if recorded && sound(&entry) {
             fs::remove_dir_all(staging)?;
         } else {
             discard(crates, &entry)?;
@@ -2285,6 +2298,28 @@ fn unescape(value: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A kept entry whose record (meta.json) is damaged is replaced by the
+    /// next compilation of its key, even with its files whole: a hit cannot
+    /// read it, and kept, it would make the key miss until evicted.
+    #[test]
+    fn an_entry_with_a_damaged_record_is_replaced() {
+        let dir = crate::test_tmp::tempdir();
+        let crates = dir.path().join(DIR);
+        let index = crates.join(VARIANTS).join("key");
+        let record = br#"{"files":{}}"#;
+        let stage = |name: &str| {
+            let staging = dir.path().join(name);
+            fs::create_dir_all(&staging).unwrap();
+            fs::write(staging.join("meta.json"), record).unwrap();
+            staging
+        };
+        publish_variant(&crates, &index, "key", record, &stage("first"), |_| true).unwrap();
+        let [entry] = variants(&crates, &index).try_into().expect("one entry");
+        fs::write(entry.join("meta.json"), b"{trunc").unwrap();
+        publish_variant(&crates, &index, "key", record, &stage("second"), |_| true).unwrap();
+        assert_eq!(fs::read(entry.join("meta.json")).unwrap(), record);
+    }
 
     fn args(text: &[&str]) -> Vec<OsString> {
         text.iter().map(OsString::from).collect()
