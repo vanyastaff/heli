@@ -581,9 +581,11 @@ mod tests {
             dir.path().join("pool").into_os_string()
         };
         let pool = Arc::new(Pool::open(&name, 2).unwrap().0);
-        let other = Pool::open(&name, 2).unwrap().0;
         assert_eq!(pool.withhold().unwrap(), Some(1));
-        assert!(other.lend(&std::sync::atomic::AtomicU32::new(0)).unwrap());
+        // The last free slot goes out on loan: none is left to withhold.
+        // (A second `Pool::open` of the same FIFO fails on Unix: one daemon
+        // owns a pool.)
+        assert!(pool.lend(&std::sync::atomic::AtomicU32::new(0)).unwrap());
         let mut line = Some(Line::new(Arc::clone(&pool)).unwrap());
         line.as_ref().unwrap().join();
         assert!(pool.owed());
