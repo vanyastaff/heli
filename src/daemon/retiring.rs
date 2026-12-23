@@ -12,7 +12,7 @@
 //!   record whose daemon is gone (killed, crashed: its pid may be another
 //!   process's by now) is told apart and removed ([`live`]);
 //! - `<pid>.cancel-<run>`, which another daemon creates to cancel one of its
-//!   runs (`cargo heli cancel`, [`ask_cancel`]); the retiring daemon looks
+//!   runs (`cargo heli cancel`, [`cancel`]); the retiring daemon looks
 //!   for them every [`LOOK`] and removes each as it acts on it.
 //!
 //! The retiring daemon removes all three as it exits.
@@ -20,13 +20,16 @@
 use std::fs::{File, TryLockError};
 use std::io;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use super::registry::Elsewhere;
 use crate::status;
 
 /// How often a retiring daemon looks for cancel requests.
 pub const LOOK: Duration = Duration::from_millis(200);
+
+/// The longest [`cancel`] waits for a retiring daemon to end a run of its.
+const CANCEL_WAIT: Duration = Duration::from_secs(10);
 
 /// What a retiring daemon tells of itself: what `status` shows of it.
 pub type Record = status::Retiring;
@@ -152,6 +155,37 @@ pub fn still_held(dir: &Path, held: &[Elsewhere]) -> Vec<Elsewhere> {
         )
         .cloned()
         .collect()
+}
+
+/// Cancels run `run` of a retiring daemon in `dir`, when one lists it: asks
+/// it to, then waits until its record no longer lists the run, within
+/// [`CANCEL_WAIT`]. Returns that daemon's pid, or why it could not; `None`
+/// when no retiring daemon has the run. The new daemon does this for
+/// `cancel`, and the client itself while there is none.
+pub fn cancel(dir: &Path, run: &str) -> Option<Result<u32, String>> {
+    let pid = live(dir)
+        .into_iter()
+        .find(|record| record.runs.iter().any(|listed| listed.id == run))?
+        .pid;
+    if let Err(error) = ask_cancel(dir, pid, run) {
+        return Some(Err(format!(
+            "cannot ask the retiring daemon {pid} to cancel {run}: {error}"
+        )));
+    }
+    let deadline = Instant::now() + CANCEL_WAIT;
+    while live(dir)
+        .iter()
+        .any(|record| record.pid == pid && record.runs.iter().any(|listed| listed.id == run))
+    {
+        if Instant::now() >= deadline {
+            return Some(Err(format!(
+                "the retiring daemon {pid} did not end {run} within {} s",
+                CANCEL_WAIT.as_secs()
+            )));
+        }
+        std::thread::sleep(LOOK);
+    }
+    Some(Ok(pid))
 }
 
 /// Asks retiring daemon `pid` in `dir` to cancel `run`.

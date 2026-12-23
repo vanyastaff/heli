@@ -516,8 +516,8 @@ cargo heli recycle                                 (internal: the post-checkout 
     when `log` has no record of the run or cannot read it. For `rerun`, the
     rerun's own code; 1 when there is nothing to rerun ("Reruns" below).
   - For `cancel`: 0 once the run's processes are gone; 1 when the run is
-    not in flight (it ended, or never was), when no daemon runs (`cancel`
-    starts none), or when the daemon cannot cancel it (too old: it is asked
+    not in flight (it ended, or never was), when no daemon runs and no
+    retiring one has the run (`cancel` starts none), or when the daemon cannot cancel it (too old: it is asked
     to retire); 2 for a run id that is not one. The client of a cancelled
     run exits as its process did: on Windows 1, on Unix of SIGTERM (or
     SIGKILL).

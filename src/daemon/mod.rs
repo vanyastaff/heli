@@ -101,9 +101,6 @@ const BIND_WAIT: Duration = Duration::from_secs(5);
 /// there ([`Daemon::exit_if_retired`]), before it exits where it is.
 const WAKE_WAIT: Duration = Duration::from_secs(1);
 
-/// The longest `cancel` waits for a retiring daemon to end a run of its.
-const CANCEL_WAIT: Duration = Duration::from_secs(10);
-
 /// The longest a test run waits for its test slots (docs/runs.md, "Where a
 /// run can wait").
 const TEST_SLOT_WAIT: Duration = Duration::from_secs(5);
@@ -618,39 +615,16 @@ impl Daemon {
     }
 
     /// Cancels run `run` of a retiring daemon (docs/daemon.md, "Handover"),
-    /// when one lists it: asks it to, then answers once its record no longer
-    /// lists the run, within [`CANCEL_WAIT`]. `None` when no retiring daemon
-    /// has it.
+    /// when one lists it. `None` when no retiring daemon has it.
     fn cancel_retiring(&self, run: &str) -> Option<Reply> {
-        let lists = |pid: u32| {
-            retiring::live(&self.retiring_dir).iter().any(|record| {
-                record.pid == pid && record.runs.iter().any(|listed| listed.id == run)
-            })
-        };
-        let pid = retiring::live(&self.retiring_dir)
-            .into_iter()
-            .find(|record| record.runs.iter().any(|listed| listed.id == run))?
-            .pid;
-        if let Err(error) = retiring::ask_cancel(&self.retiring_dir, pid, run) {
-            return Some(Reply::CancelFailed {
-                message: format!("cannot ask the retiring daemon {pid} to cancel {run}: {error}"),
-            });
-        }
-        let deadline = Instant::now() + CANCEL_WAIT;
-        while lists(pid) {
-            if Instant::now() >= deadline {
-                return Some(Reply::CancelFailed {
-                    message: format!(
-                        "the retiring daemon {pid} did not end {run} within {} s",
-                        CANCEL_WAIT.as_secs()
-                    ),
-                });
+        Some(match retiring::cancel(&self.retiring_dir, run)? {
+            Ok(pid) => {
+                self.log
+                    .write(&format!("cancelled {run} of the retiring daemon {pid}"));
+                Reply::Cancelled
             }
-            std::thread::sleep(retiring::LOOK);
-        }
-        self.log
-            .write(&format!("cancelled {run} of the retiring daemon {pid}"));
-        Some(Reply::Cancelled)
+            Err(message) => Reply::CancelFailed { message },
+        })
     }
 
     /// Executes `request` for the client on `stream`, or attaches the

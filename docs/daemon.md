@@ -121,7 +121,9 @@ daemon's `status` lists the retiring daemons and their runs (`retiring`;
 with no daemon at all, the client reads the records itself), `log` reads
 their records from disk, and `cancel` of one of their runs leaves a
 `<pid>.cancel-<run>` request that the retiring daemon acts on within
-200 ms. On Windows the retiring daemon's clients keep their instances of
+200 ms. With no new daemon, `cancel` leaves that request itself, and
+`stop --now` cancels the retiring daemons' runs along with the daemon's,
+naming them when it asks (`stop` without `--now` says whose runs go on). On Windows the retiring daemon's clients keep their instances of
 the pipe, so the pipe stays, with every instance taken: a client that
 finds it busy and a retiring daemon alive starts the new daemon as when
 there is no pipe, and the new daemon creates its instances of that pipe

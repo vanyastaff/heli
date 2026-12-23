@@ -391,7 +391,8 @@ and the client asks it to retire as after a mismatch. With `--now` the
 client cancels the runs in flight (as `cancel` does) after asking
 `Cancel N run(s) in flight (r1, …)? [y/N]` on stderr, read from stdin;
 `--yes` does not ask, and anything but a yes stops nothing (exit 1). With no
-daemon, `stop` says so and exits 0. **`cargo heli restart`**, with the same
+daemon, `stop` says so and exits 0. The runs of daemons that handed over
+([daemon](daemon.md), "Handover") count among those `--now` cancels. **`cargo heli restart`**, with the same
 flags, stops the daemon, waits until it has exited (or another client has
 started a new one), then starts one as `ensure` does, through the autostart
 registration when its record names this program, and names its pid and

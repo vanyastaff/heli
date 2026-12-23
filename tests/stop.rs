@@ -297,3 +297,95 @@ fn retention_keeps_a_retiring_daemons_run_records() {
     let logged = fixture.heli(["log", &held]).output().expect("run heli log");
     assert_success(&logged, "cargo heli log");
 }
+
+/// Starts a gated run, stops its daemon and waits for the handover:
+/// returns the run's client and the run's id, with no daemon listening.
+fn handed_over_run(fixture: &Fixture, gate: &std::path::Path) -> (Child, String) {
+    let (call, pid) = gated_run(fixture, gate);
+    let run = runs(&fixture.status())[0]["id"]
+        .as_str()
+        .expect("an id")
+        .to_owned();
+    let output = fixture.heli(["stop"]).output().expect("run heli stop");
+    assert_success(&output, "cargo heli stop");
+    fixture.wait_for_status("the daemon to hand over", |status| {
+        status["daemon"].is_null() && status["retiring"][0]["pid"] == pid
+    });
+    (call, run)
+}
+
+/// With no daemon but a retiring one, `cancel` reaches its run.
+#[test]
+fn cancel_reaches_a_retiring_daemon_without_a_new_one() {
+    let fixture = Fixture::new("basic");
+    let gate = fixture.path("gate");
+    let (call, run) = handed_over_run(&fixture, &gate);
+
+    let output = fixture
+        .heli(["cancel", &run])
+        .output()
+        .expect("run heli cancel");
+    assert_success(&output, "cargo heli cancel");
+    let output = finish(call);
+    assert!(!output.status.success(), "the run was cancelled");
+    assert_eq!(fixture.daemon_pid(), None, "cancel starts no daemon");
+}
+
+/// With no daemon but a retiring one, `stop` says whose runs go on, and
+/// `stop --now` cancels them.
+#[test]
+fn stop_now_cancels_a_retiring_daemons_runs() {
+    let fixture = Fixture::new("basic");
+    let gate = fixture.path("gate");
+    let (call, run) = handed_over_run(&fixture, &gate);
+
+    let output = fixture.heli(["stop"]).output().expect("run heli stop");
+    assert_success(&output, "cargo heli stop");
+    let stderr = text(&output.stderr);
+    assert!(
+        stderr.contains("no heli daemon is running") && stderr.contains(&run),
+        "{stderr}"
+    );
+
+    let output = fixture
+        .heli(["stop", "--now"])
+        .stdin(Stdio::null())
+        .output()
+        .expect("run heli stop");
+    assert!(!output.status.success(), "declined");
+    let stderr = text(&output.stderr);
+    assert!(
+        stderr.contains(&format!("Cancel 1 run(s) in flight ({run})")),
+        "{stderr}"
+    );
+
+    let output = fixture
+        .heli(["stop", "--now", "--yes"])
+        .output()
+        .expect("run heli stop");
+    assert_success(&output, "cargo heli stop --now --yes");
+    let stderr = text(&output.stderr);
+    assert!(stderr.contains(&format!("cancelled {run}")), "{stderr}");
+    let output = finish(call);
+    assert!(!output.status.success(), "the run was cancelled");
+}
+
+/// `stop --now` with a new daemon up cancels the retiring daemon's runs
+/// too.
+#[test]
+fn stop_now_cancels_retiring_runs_beside_a_new_daemon() {
+    let fixture = Fixture::new("basic");
+    let gate = fixture.path("gate");
+    let (call, run) = handed_over_run(&fixture, &gate);
+    daemon(&fixture);
+
+    let output = fixture
+        .heli(["stop", "--now", "--yes"])
+        .output()
+        .expect("run heli stop");
+    assert_success(&output, "cargo heli stop --now --yes");
+    let stderr = text(&output.stderr);
+    assert!(stderr.contains(&format!("cancelled {run}")), "{stderr}");
+    let output = finish(call);
+    assert!(!output.status.success(), "the run was cancelled");
+}

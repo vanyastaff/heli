@@ -708,10 +708,23 @@ fn ask_log(mut stream: Stream, run: RunId, select: &Select) -> Result<Infallible
 /// Cancels run `run`: asks the daemon, and starts none. Exits 0 once the
 /// run's processes are gone, else 1 after one line saying why.
 pub fn cancel(run: RunId) -> ! {
-    let failure = match Locations::resolve().and_then(|locations| reach(&locations, None)) {
-        Ok(None) => "no heli daemon is running, so no run is in flight".to_owned(),
+    let reached = Locations::resolve()
+        .and_then(|locations| reach(&locations, None).map(|stream| (locations, stream)));
+    let failure = match reached {
+        // A daemon that handed over may still serve the run, with no new
+        // daemon to ask (docs/daemon.md, "Handover").
+        Ok((locations, None)) => {
+            match crate::daemon::retiring::cancel(&locations.retiring_dir(), &run.to_string()) {
+                Some(Ok(_)) => {
+                    eprintln!("cargo-heli: cancelled {run}");
+                    std::process::exit(0)
+                }
+                Some(Err(message)) => message,
+                None => "no heli daemon is running, so no run is in flight".to_owned(),
+            }
+        }
         Err(reason) => format!("cannot cancel {run}: {reason}"),
-        Ok(Some(mut stream)) => {
+        Ok((_, Some(mut stream))) => {
             let request = Request::Cancel(CancelRequest {
                 run: run.to_string(),
             });
@@ -756,51 +769,48 @@ pub fn stop(now: bool, yes: bool, restart: Option<u32>) -> ! {
 fn stop_daemon(now: bool, yes: bool, restart: Option<u32>) -> Result<(), String> {
     let locations = Locations::resolve()?;
     let status = query_status_at(&locations)?;
+    // The runs of daemons that handed over, which `--now` ends too.
+    let retiring: Vec<&str> = status
+        .retiring
+        .iter()
+        .flat_map(|daemon| &daemon.runs)
+        .map(|run| run.id.as_str())
+        .collect();
     let Some(daemon) = &status.daemon else {
         eprintln!("cargo-heli: no heli daemon is running");
+        if now && !retiring.is_empty() {
+            confirm_cancel(&retiring, yes)?;
+            for run in &retiring {
+                cancel_in_flight(&locations, run)?;
+            }
+        } else if !retiring.is_empty() {
+            eprintln!(
+                "cargo-heli: retiring daemons still serve {} run(s) ({}); `cargo heli stop --now` cancels them",
+                retiring.len(),
+                retiring.join(", ")
+            );
+        }
         if let Some(depth) = restart {
             return start_reporting(&locations, depth);
         }
         return Ok(());
     };
     let pid = daemon.pid;
-    let in_flight: Vec<&str> = status
+    let mut in_flight: Vec<&str> = status
         .runs
         .iter()
         .filter(|run| run.exit.is_none())
         .map(|run| run.id.as_str())
         .collect();
-    if now && !in_flight.is_empty() && !yes {
-        eprint!(
-            "Cancel {} run(s) in flight ({})? [y/N] ",
-            in_flight.len(),
-            in_flight.join(", ")
-        );
-        let _ = io::stderr().flush();
-        let mut answer = String::new();
-        let _ = io::stdin().read_line(&mut answer);
-        if !matches!(answer.trim(), "y" | "Y" | "yes" | "Yes") {
-            return Err("nothing stopped".to_owned());
-        }
-    }
     // Cancelled first: a retired daemon exits as its last run ends, before
     // it could answer the cancel.
     if now {
+        in_flight.extend(&retiring);
+        if !in_flight.is_empty() {
+            confirm_cancel(&in_flight, yes)?;
+        }
         for run in &in_flight {
-            if let Some(mut stream) = reach(&locations, None)? {
-                let request = Request::Cancel(CancelRequest {
-                    run: (*run).to_owned(),
-                });
-                match protocol::write_message(&mut stream, &request)
-                    .and_then(|()| protocol::read_message::<Reply>(&mut stream))
-                {
-                    Ok(Reply::Cancelled) => eprintln!("cargo-heli: cancelled {run}"),
-                    Ok(Reply::CancelFailed { message }) => {
-                        eprintln!("cargo-heli: warning: {message}");
-                    }
-                    _ => eprintln!("cargo-heli: warning: cannot cancel {run}"),
-                }
-            }
+            cancel_in_flight(&locations, run)?;
         }
     }
     let Some(mut stream) = reach(&locations, None)? else {
@@ -855,6 +865,56 @@ fn stop_daemon(now: bool, yes: bool, restart: Option<u32>) -> Result<(), String>
         std::thread::sleep(Duration::from_millis(200));
     }
     start_reporting(&locations, depth)
+}
+
+/// Asks before `stop --now` cancels `runs`, unless `yes`.
+fn confirm_cancel(runs: &[&str], yes: bool) -> Result<(), String> {
+    if yes {
+        return Ok(());
+    }
+    eprint!(
+        "Cancel {} run(s) in flight ({})? [y/N] ",
+        runs.len(),
+        runs.join(", ")
+    );
+    let _ = io::stderr().flush();
+    let mut answer = String::new();
+    let _ = io::stdin().read_line(&mut answer);
+    if matches!(answer.trim(), "y" | "Y" | "yes" | "Yes") {
+        Ok(())
+    } else {
+        Err("nothing stopped".to_owned())
+    }
+}
+
+/// Cancels `run` for `stop --now`: through the daemon when one answers
+/// (which reaches a retiring daemon's runs too), else by asking the retiring
+/// daemon that has it. A run that cannot be cancelled is a warning.
+fn cancel_in_flight(locations: &Locations, run: &str) -> Result<(), String> {
+    let cancelled = match reach(locations, None)? {
+        Some(mut stream) => {
+            let request = Request::Cancel(CancelRequest {
+                run: run.to_owned(),
+            });
+            match protocol::write_message(&mut stream, &request)
+                .and_then(|()| protocol::read_message::<Reply>(&mut stream))
+            {
+                Ok(Reply::Cancelled) => Ok(()),
+                Ok(Reply::CancelFailed { message }) => Err(message),
+                _ => Err(format!("cannot cancel {run}")),
+            }
+        }
+        None => match crate::daemon::retiring::cancel(&locations.retiring_dir(), run) {
+            Some(cancelled) => cancelled.map(drop),
+            // Ended meanwhile.
+            None => return Ok(()),
+        },
+    };
+    match cancelled {
+        Ok(()) => eprintln!("cargo-heli: cancelled {run}"),
+        Err(message) => eprintln!("cargo-heli: warning: {message}"),
+    }
+    Ok(())
 }
 
 /// Makes sure a daemon runs, as `ensure` does, and says which.
