@@ -733,7 +733,9 @@ fn a_second_daemon_exits_at_once() {
 /// A call that finds no daemon at its endpoint, while another daemon holds
 /// the state directory's lock, waits for that one to listen rather than
 /// giving up at once (two calls starting daemons together rely on it). Here
-/// the holder listens elsewhere, so after 5 s the call runs directly.
+/// the holder listens elsewhere, so after 5 s the call runs directly. (The
+/// 5 s are the starting stage's, which the call waits for while it runs, so
+/// on a loaded host the call reports its own, somewhat longer, wait.)
 #[test]
 fn a_call_waits_for_the_daemon_that_holds_the_lock() {
     let fixture = Fixture::new("basic");
@@ -750,8 +752,42 @@ fn a_call_waits_for_the_daemon_that_holds_the_lock() {
     heli.env("HELI_ENDPOINT", &elsewhere);
     let started = std::time::Instant::now();
     let warning = assert_ran_directly_with_one_warning(&fixture, &mut heli);
-    assert!(warning.contains("did not listen within 5 s"), "{warning}");
+    assert!(
+        warning.contains("did not listen within ") && warning.contains(" s of its start"),
+        "{warning}"
+    );
     assert!(started.elapsed() >= std::time::Duration::from_secs(5));
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(30),
+        "a daemon that found the lock held is no reason to wait 30 s"
+    );
+}
+
+/// A daemon that starts and is slow to listen, as one on a loaded host is,
+/// is waited for past 5 s while its process runs: the call runs through it,
+/// not directly.
+#[test]
+fn a_call_waits_past_5_s_for_a_daemon_that_is_slow_to_listen() {
+    let fixture = Fixture::new("basic");
+    fixture.configure("[test]\nstart_delay_ms = 7000\n");
+    let echo = fixture.echo_args();
+    let started = std::time::Instant::now();
+    let output = fixture
+        .heli(["exec", "--"])
+        .arg(&echo)
+        .output()
+        .expect("run heli");
+    assert_success(&output, "cargo heli exec");
+    assert_eq!(
+        support::without_footer(&output.stderr),
+        "echo-args: stderr\n",
+        "ran through the daemon, with no fallback warning"
+    );
+    assert!(
+        started.elapsed() >= std::time::Duration::from_secs(7),
+        "the daemon listened only after its delay"
+    );
+    assert!(fixture.daemon_pid().is_some(), "the daemon runs");
 }
 
 /// A daemon that finds the state directory's lock held by one still going
