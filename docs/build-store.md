@@ -905,7 +905,7 @@ dated as the program is: cargo compares that file's time with the script's
 dependencies and with the script's run. cargo then runs heli with
 everything it gives a build script (`src/scripts.rs`):
 
-- **The key** is a digest of the program, its arguments, and what cargo
+- **The key** is a BLAKE3 digest of the program, its arguments, and what cargo
   tells a build script: `TARGET`, `HOST`, `PROFILE`, `OPT_LEVEL`, `DEBUG`,
   `RUSTC`, `RUSTDOC`, `RUSTC_LINKER`, `RUSTC_WORKSPACE_WRAPPER`, `CARGO`,
   `CARGO_ENCODED_RUSTFLAGS`, and every `CARGO_FEATURE_*`, `CARGO_CFG_*`,
@@ -922,7 +922,9 @@ everything it gives a build script (`src/scripts.rs`):
 - **A hit** is a kept run whose variables and files are as recorded: heli
   empties `OUT_DIR`, copies the kept one into it, and prints what the
   program printed. Several runs of one key are kept side by side, one for
-  each set of values the script named.
+  each set of values the script named. A kept run records each of its
+  files with its length: one that lost a file is not replayed, and the next
+  run of the script takes its place.
 
 `OUT_DIR` is in what a script prints (`rustc-link-search`) and often in
 what it writes, and it is not at the same place below every build

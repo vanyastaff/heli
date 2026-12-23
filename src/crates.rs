@@ -800,15 +800,7 @@ impl Compilation {
             return code;
         }
         // One compilation of a key at a time: a second waits, then hits.
-        let lock = fs::create_dir_all(self.crates.join(".locks"))
-            .and_then(|()| {
-                File::options()
-                    .create(true)
-                    .truncate(false)
-                    .write(true)
-                    .open(self.crates.join(".locks").join(&key))
-            })
-            .and_then(|file| file.lock().map(|()| file));
+        let lock = lock_key(&self.crates, &key);
         let missed = match self.any_hit(&index, args) {
             Ok(code) if lock.is_ok() => return code,
             Ok(_) => "no lock for its key".to_owned(),
@@ -1541,6 +1533,20 @@ pub(crate) fn variants(crates: &Path, index: &Path) -> Vec<PathBuf> {
         .collect()
 }
 
+/// The lock of `key`, held while the returned file is open: one
+/// compilation, or one run of a build script, of a key at a time.
+pub(crate) fn lock_key(crates: &Path, key: &str) -> std::io::Result<File> {
+    let locks = crates.join(".locks");
+    fs::create_dir_all(&locks)?;
+    let file = File::options()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(locks.join(key))?;
+    file.lock()?;
+    Ok(file)
+}
+
 /// Publishes `staging` as the entry of `key` that records `record`, and
 /// lists it in `index`.
 ///
@@ -1715,10 +1721,6 @@ pub(crate) fn digest_of(path: &Path) -> Option<String> {
     let mut hasher = blake3::Hasher::new();
     std::io::copy(&mut file, &mut hasher).ok()?;
     Some(hasher.finalize().to_hex().to_string())
-}
-
-pub(crate) fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
 /// `text` as it appears inside a JSON string.

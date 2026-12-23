@@ -49,7 +49,6 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 
 use crate::crates;
 
@@ -73,8 +72,9 @@ const SPELLINGS: [&str; 5] = ["", "-native", "-slashed", "-escaped", "-native-es
 /// of each key.
 pub const INDEX: &str = ".scripts";
 
-/// The version of a kept run's layout and key.
-const SCHEMA: u32 = 1;
+/// The version of a kept run's layout and key. 2: the key is a BLAKE3
+/// digest, and the record lists the run's files.
+const SCHEMA: u32 = 2;
 
 /// An `OUT_DIR` larger than this is not kept.
 const LIMIT: u64 = 1 << 30;
@@ -189,6 +189,17 @@ struct Meta {
     /// The files in `out/` kept with the placeholder, `/` between the
     /// components of their paths.
     rewritten: Vec<String>,
+    /// Every file of the entry but its record and `used`, `/` between the
+    /// components of its path, with its length.
+    files: Vec<(String, u64)>,
+}
+
+/// Whether every file `meta` lists is in `entry` with its recorded length:
+/// half a kept run would be replayed as if it were all of it.
+fn whole(entry: &Path, meta: &Meta) -> bool {
+    meta.files.iter().all(|(name, length)| {
+        fs::metadata(entry.join(name)).is_ok_and(|file| file.is_file() && file.len() == *length)
+    })
 }
 
 impl Run {
@@ -223,15 +234,7 @@ impl Run {
             return 0;
         }
         // One run of a key at a time: a second waits, then replays it.
-        let lock = fs::create_dir_all(self.crates.join(".locks"))
-            .and_then(|()| {
-                File::options()
-                    .create(true)
-                    .truncate(false)
-                    .write(true)
-                    .open(self.crates.join(".locks").join(&key))
-            })
-            .and_then(|file| file.lock().map(|()| file));
+        let lock = crates::lock_key(&self.crates, &key);
         if lock.is_ok() && self.hit(&key) {
             return 0;
         }
@@ -241,11 +244,11 @@ impl Run {
     /// The key of this run: what decides it before the program says what
     /// else it read.
     fn key(&self, args: &[OsString]) -> Option<String> {
-        let mut hasher = Sha256::new();
+        let mut hasher = blake3::Hasher::new();
         let mut field = |name: &str, value: &[u8]| {
-            hasher.update((name.len() as u64).to_le_bytes());
+            hasher.update(&(name.len() as u64).to_le_bytes());
             hasher.update(name.as_bytes());
-            hasher.update((value.len() as u64).to_le_bytes());
+            hasher.update(&(value.len() as u64).to_le_bytes());
             hasher.update(value);
         };
         field("schema", &SCHEMA.to_le_bytes());
@@ -264,7 +267,7 @@ impl Run {
         for (name, value) in vars {
             field(&name, &self.placeheld(value.as_bytes()).0);
         }
-        Some(crates::hex(&hasher.finalize()))
+        Some(hasher.finalize().to_hex().to_string())
     }
 
     /// The paths that differ from one build directory to the next, in
@@ -364,7 +367,7 @@ impl Run {
             let Some(meta) = meta else {
                 continue;
             };
-            if meta.schema != SCHEMA || !self.still(&meta) {
+            if meta.schema != SCHEMA || !self.still(&meta) || !whole(&entry, &meta) {
                 continue;
             }
             let (Ok(stdout), Ok(stderr)) = (
@@ -524,12 +527,17 @@ impl Run {
         }
         fs::write(staging.join("stdout"), self.placeheld(stdout).0)?;
         fs::write(staging.join("stderr"), self.placeheld(stderr).0)?;
+        let files = files_in(staging)?
+            .into_iter()
+            .map(|(path, name)| Ok((name, fs::metadata(staging.join(path))?.len())))
+            .collect::<std::io::Result<_>>()?;
         let meta = Meta {
             schema: SCHEMA,
             crate_name: std::env::var("CARGO_PKG_NAME").unwrap_or_default(),
             env,
             read,
             rewritten,
+            files,
         };
         let record = serde_json::to_vec(&meta).map_err(std::io::Error::other)?;
         fs::write(staging.join("meta.json"), &record)?;
@@ -542,7 +550,7 @@ impl Run {
             key,
             &record,
             staging,
-            |entry| entry.join("meta.json").is_file(),
+            |entry| whole(entry, &meta),
         )
     }
 
@@ -1010,6 +1018,25 @@ mod tests {
         forget_restored(&second.out);
         assert_eq!(fs::read_dir(&second.out).unwrap().count(), 0);
         assert!(!marker(&second.out).exists());
+    }
+
+    /// A kept run that lost a file is not replayed, and the next run of its
+    /// key takes its place.
+    #[test]
+    fn a_kept_run_that_lost_a_file_is_not_replayed_and_is_replaced() {
+        let dir = crate::test_tmp::tempdir();
+        let run = run_in(&dir.path().join("store").join("c2").join("bc1f29c69ee791"));
+        fs::create_dir_all(&run.out).unwrap();
+        fs::write(run.out.join("a.h"), "#define A 1\n").unwrap();
+        run.keep("0123abcd", b"", b"").expect("kept");
+        let entry = run.kept("0123abcd").pop().expect("an entry");
+        fs::remove_file(entry.join("out").join("a.h")).unwrap();
+
+        assert!(!run.hit("0123abcd"), "half a run was replayed");
+
+        run.keep("0123abcd", b"", b"").expect("kept again");
+        assert!(run.hit("0123abcd"));
+        assert!(entry.join("out").join("a.h").is_file());
     }
 
     #[test]
