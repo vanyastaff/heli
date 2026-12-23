@@ -915,6 +915,11 @@ everything it gives a build script (`src/scripts.rs`):
   directory's path replaced by a placeholder. `OUT_DIR`, `NUM_JOBS`, the
   jobserver and `CARGO_TRIM_PATHS_*` are not part of it: they differ from
   one build directory to the next without changing what the script makes.
+  A `DEP_*` value that names something in the build directory (the headers
+  or libraries a dependency's script generated) adds the content there,
+  text files with the same placeholders: the value is the same whatever the
+  dependency wrote. What holds a link, or more than 1 GiB, or a value
+  whose paths heli cannot find, leaves the run unshared.
 - **A miss** runs the program, passes on what it prints, and keeps the
   run as an entry of `<store>/.crates/`: what it printed, a copy of its
   `OUT_DIR`, the value of each variable it named

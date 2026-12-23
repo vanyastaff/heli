@@ -226,10 +226,13 @@ impl Run {
     /// Replays a kept run, or runs the program and keeps the run; the exit
     /// code.
     fn run(&self, args: &[OsString]) -> i32 {
-        let Some(key) = self.key(args) else {
-            self.note("script-unshared", "its key cannot be told");
-            forget_restored(&self.out);
-            return plain(&self.program, args);
+        let key = match self.key(args) {
+            Ok(key) => key,
+            Err(why) => {
+                self.note("script-unshared", &why);
+                forget_restored(&self.out);
+                return plain(&self.program, args);
+            }
         };
         if self.hit(&key).is_ok() {
             return 0;
@@ -254,8 +257,8 @@ impl Run {
     }
 
     /// The key of this run: what decides it before the program says what
-    /// else it read.
-    fn key(&self, args: &[OsString]) -> Option<String> {
+    /// else it read. Else why it cannot be told.
+    fn key(&self, args: &[OsString]) -> Result<String, String> {
         let mut hasher = blake3::Hasher::new();
         let mut field = |name: &str, value: &[u8]| {
             hasher.update(&(name.len() as u64).to_le_bytes());
@@ -264,12 +267,14 @@ impl Run {
             hasher.update(value);
         };
         field("schema", &SCHEMA.to_le_bytes());
-        field("program", crates::digest_of(&self.program)?.as_bytes());
+        let program = crates::digest_of(&self.program).ok_or("its program cannot be read")?;
+        field("program", program.as_bytes());
         if let Some(local) = &self.local {
             field("tree", local.tree.as_bytes());
         }
         for arg in args {
-            field("arg", &self.placeheld(arg.to_str()?.as_bytes()).0);
+            let arg = arg.to_str().ok_or("an argument is not UTF-8")?;
+            field("arg", &self.placeheld(arg.as_bytes()).0);
         }
         let mut vars: Vec<(String, String)> = std::env::vars_os()
             .filter_map(|(name, value)| Some((name.into_string().ok()?, value.into_string().ok()?)))
@@ -278,8 +283,94 @@ impl Run {
         vars.sort();
         for (name, value) in vars {
             field(&name, &self.placeheld(value.as_bytes()).0);
+            if name.starts_with("DEP_") {
+                for (path, content) in self.generated(&name, &value)? {
+                    field("dep", path.as_bytes());
+                    field("content", content.as_bytes());
+                }
+            }
         }
-        Some(hasher.finalize().to_hex().to_string())
+        Ok(hasher.finalize().to_hex().to_string())
+    }
+
+    /// What the value of the `DEP_*` variable `name` names in the build
+    /// directory, each path (placeheld) with its content's digest: a
+    /// dependency's script generates there what this one reads (headers,
+    /// libraries), and the value is the same whatever it wrote. An error
+    /// where the value names the build directory in a way no path of it is
+    /// found, or what is there cannot be digested: the run is not shared.
+    fn generated(&self, name: &str, value: &str) -> Result<Vec<(String, String)>, String> {
+        // One path, or a list of them.
+        let listed = std::env::split_paths(value).chain(value.split(';').map(PathBuf::from));
+        let mut paths: Vec<PathBuf> = std::iter::once(PathBuf::from(value))
+            .chain(listed)
+            .map(|path| resolved(&path))
+            .filter(|path| path.starts_with(&self.build))
+            .collect();
+        paths.sort();
+        paths.dedup();
+        if paths.is_empty() && self.placeheld(value.as_bytes()).1 {
+            return Err(format!(
+                "{name} names the build directory in a form heli cannot follow"
+            ));
+        }
+        paths
+            .into_iter()
+            .map(|path| {
+                let spelled = self.placeheld_text(&path.to_string_lossy());
+                let content = self
+                    .content(&path)
+                    .map_err(|error| format!("cannot digest what {name} names: {error}"))?;
+                Ok((spelled, content.unwrap_or_default()))
+            })
+            .collect()
+    }
+
+    /// The digest of what is at `path`: a file's content, or for a
+    /// directory the names and contents of everything in it; `None` where
+    /// there is nothing. A text file that names `OUT_DIR` or the build
+    /// directory is digested with the placeholder, as it is kept, so that
+    /// the same output of two build directories has one digest. An error
+    /// for a link, or more than [`LIMIT`] bytes.
+    fn content(&self, path: &Path) -> std::io::Result<Option<String>> {
+        let kind = match fs::metadata(path) {
+            Ok(meta) => meta,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        if !kind.is_dir() {
+            return crates::digest_of(path)
+                .map(Some)
+                .ok_or_else(|| std::io::Error::other("a file cannot be read"));
+        }
+        let mut hasher = blake3::Hasher::new();
+        let mut total = 0;
+        let mut add = |bytes: &[u8]| {
+            hasher.update(&(bytes.len() as u64).to_le_bytes());
+            hasher.update(bytes);
+        };
+        for (below, name) in files_in(path)? {
+            let file = path.join(below);
+            let length = fs::metadata(&file)?.len();
+            total += length;
+            if total > LIMIT {
+                return Err(std::io::Error::other("the directory is too large"));
+            }
+            add(name.as_bytes());
+            if length <= TEXT_LIMIT {
+                let bytes = fs::read(&file)?;
+                if std::str::from_utf8(&bytes).is_ok() {
+                    add(&self.placeheld(&bytes).0);
+                } else {
+                    add(&bytes);
+                }
+            } else {
+                let digest = crates::digest_of(&file)
+                    .ok_or_else(|| std::io::Error::other("a file cannot be read"))?;
+                add(digest.as_bytes());
+            }
+        }
+        Ok(Some(format!("dir:{}", hasher.finalize().to_hex())))
     }
 
     /// The paths that differ from one build directory to the next, in

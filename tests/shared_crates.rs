@@ -77,6 +77,49 @@ fn vendor(fixture: &Fixture) -> PathBuf {
             ),
         ],
     );
+    vendored(
+        &root.join("heli-links-sys"),
+        &[
+            (
+                "Cargo.toml",
+                "[package]\nname='heli-links-sys'\nversion='1.0.0'\nedition='2021'\n\
+                 links='heli_links'\nbuild='build.rs'\n",
+            ),
+            (
+                "build.rs",
+                "fn main() {\n    let out = std::env::var(\"OUT_DIR\").unwrap();\n    \
+                 let flavor = std::env::var(\"HELI_TEST_FLAVOR\").unwrap_or_default();\n    \
+                 std::fs::create_dir_all(format!(\"{out}/include\")).unwrap();\n    \
+                 std::fs::write(format!(\"{out}/include/flavor.h\"), flavor).unwrap();\n    \
+                 println!(\"cargo::rerun-if-env-changed=HELI_TEST_FLAVOR\");\n    \
+                 println!(\"cargo:include={out}/include\");\n}\n",
+            ),
+            ("src/lib.rs", ""),
+        ],
+    );
+    vendored(
+        &root.join("heli-links-user"),
+        &[
+            (
+                "Cargo.toml",
+                "[package]\nname='heli-links-user'\nversion='1.0.0'\nedition='2021'\n\
+                 build='build.rs'\n[dependencies]\nheli-links-sys='=1.0.0'\n",
+            ),
+            (
+                "build.rs",
+                "use std::io::Write;\n\
+                 fn main() {\n    let out = std::env::var(\"OUT_DIR\").unwrap();\n    \
+                 if let Ok(runs) = std::env::var(\"HELI_TEST_SCRIPT_RUNS\") {\n        \
+                 let mut runs = std::fs::OpenOptions::new().create(true).append(true)\
+                 .open(runs).unwrap();\n        runs.write_all(b\"run\\n\").unwrap();\n    }\n    \
+                 let include = std::env::var(\"DEP_HELI_LINKS_INCLUDE\").unwrap();\n    \
+                 let flavor = std::fs::read_to_string(format!(\"{include}/flavor.h\")).unwrap();\n    \
+                 std::fs::write(format!(\"{out}/seen.txt\"), flavor).unwrap();\n    \
+                 println!(\"cargo::rerun-if-changed=build.rs\");\n}\n",
+            ),
+            ("src/lib.rs", "pub fn value() -> u32 { 12 }\n"),
+        ],
+    );
     root
 }
 
@@ -565,6 +608,57 @@ fn a_build_script_runs_once_for_every_build_directory() {
     ] {
         assert!(log.contains(what), "no `{what}` in:\n{log}");
     }
+}
+
+/// A script that reads what its dependency generated (`DEP_*` names a
+/// directory in the build directory) is run again where that differs: the
+/// variable says only where to look.
+#[test]
+fn a_script_runs_again_when_what_its_dependency_generated_differs() {
+    let fixture = Fixture::new("basic");
+    let store = fixture.path("store");
+    fixture.configure(&format!(
+        "[store]\npaths = ['{}']\nshared_crates = true\nshared_scripts = true\n",
+        store.display()
+    ));
+    let vendor = vendor(&fixture);
+    let runs = fixture.path("script-runs");
+    let build = |name: &str, flavor: &str| {
+        let project = project_on(&fixture, name, &vendor, "heli-links-user");
+        let output = fixture
+            .heli(["--cache", "off", "build", "--quiet"])
+            .current_dir(&project)
+            .env_remove("CARGO_TARGET_DIR")
+            .env("HELI_TEST_SCRIPT_RUNS", &runs)
+            .env("HELI_TEST_FLAVOR", flavor)
+            .output()
+            .expect("run heli");
+        assert_success(&output, "cargo heli build");
+    };
+    let ran = || {
+        std::fs::read_to_string(&runs)
+            .unwrap_or_default()
+            .lines()
+            .count()
+    };
+    let seen = || -> Vec<String> {
+        let mut seen: Vec<String> = artifacts(&store, "seen", ".txt")
+            .iter()
+            .map(|path| std::fs::read_to_string(path).expect("seen.txt"))
+            .collect();
+        seen.sort();
+        seen
+    };
+
+    build("first", "plain");
+    build("second", "salty");
+    assert_eq!(seen(), ["plain", "salty"], "a stale OUT_DIR was replayed");
+    assert_eq!(ran(), 2);
+
+    // The same headers in a third build directory: the first run serves.
+    build("third", "plain");
+    assert_eq!(seen(), ["plain", "plain", "salty"]);
+    assert_eq!(ran(), 2, "the same dependency output ran the script again");
 }
 
 /// Without `shared_scripts`, each build directory runs the script itself.
